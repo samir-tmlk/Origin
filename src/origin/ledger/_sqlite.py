@@ -17,8 +17,16 @@ CREATE TABLE IF NOT EXISTS events (
     payload TEXT NOT NULL,
     at TEXT NOT NULL,
     PRIMARY KEY (investigation_id, seq)
-);
+) WITHOUT ROWID;  -- no hidden second key for INSERT OR REPLACE to collide on
 CREATE TRIGGER IF NOT EXISTS events_are_immutable BEFORE UPDATE ON events
+BEGIN SELECT RAISE(ABORT, 'the ledger is append-only'); END;
+CREATE TRIGGER IF NOT EXISTS events_are_permanent BEFORE DELETE ON events
+BEGIN SELECT RAISE(ABORT, 'the ledger is append-only'); END;
+-- REPLACE removes the old row without firing the delete trigger, so inserts must go at the end.
+CREATE TRIGGER IF NOT EXISTS events_only_grow BEFORE INSERT ON events
+WHEN NEW.seq IS NOT (
+    SELECT COALESCE(MAX(seq) + 1, 0) FROM events WHERE investigation_id = NEW.investigation_id
+)
 BEGIN SELECT RAISE(ABORT, 'the ledger is append-only'); END;
 """
 _MAX_SEQ = 2**62  # SQLite integers are 64-bit; a larger cursor would overflow

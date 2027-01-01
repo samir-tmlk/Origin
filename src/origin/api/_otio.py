@@ -1,8 +1,24 @@
-"""A report's timeline as OpenTimelineIO: a picture track and, if sound was attributed, a sound track."""
+"""A report's timeline as OpenTimelineIO: a picture track and, if sound was attributed, a sound track.
+
+Every clip's media is left missing, for the editor to link: `Source.url` says where something was
+published, not where playable media is. A web address is kept as metadata only.
+"""
+
+from urllib.parse import urlsplit
 
 import opentimelineio as otio
 
-from origin.contracts import Report
+from origin.contracts import Report, Source
+
+
+def _publication_url(source: Source | None) -> str | None:
+    if source is None or source.url is None:
+        return None
+    try:
+        parts = urlsplit(source.url)
+    except ValueError:
+        return None
+    return source.url if parts.scheme in ("http", "https") and parts.netloc else None
 
 
 def _track(report: Report, kind: str, audio: bool, rate: float) -> otio.schema.Track:
@@ -21,19 +37,17 @@ def _track(report: Report, kind: str, audio: bool, rate: float) -> otio.schema.T
             track.append(gap)
             continue
         source = sources.get(source_id)
-        media = (
-            otio.schema.ExternalReference(target_url=source.url)
-            if source and source.url
-            else otio.schema.MissingReference()
-        )
+        origin = {"source_id": source_id, "correspondence_ids": block.correspondence_ids}
+        if url := _publication_url(source):
+            origin["publication_url"] = url
         clip = otio.schema.Clip(
             name=(source.title if source else None) or source_id,
-            media_reference=media,
+            media_reference=otio.schema.MissingReference(),
             source_range=otio.opentime.TimeRange(
                 start_time=otio.opentime.RationalTime(round(reference.start * rate), rate),
                 duration=duration,
             ),
-            metadata={"origin": {"source_id": source_id, "correspondence_ids": block.correspondence_ids}},
+            metadata={"origin": origin},
         )
         speed = (reference.end - reference.start) / (block.query.end - block.query.start)
         if abs(speed - 1) > 0.01:

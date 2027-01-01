@@ -1,13 +1,15 @@
 """Which file an asset id may open, and serving it by byte range."""
 
+import hashlib
 import re
 from collections.abc import Iterator, Mapping
+from functools import lru_cache
 from pathlib import Path
 
 from fastapi import HTTPException
 from fastapi.responses import StreamingResponse
 
-from origin.contracts import ConnectorPolicy, Report
+from origin.contracts import ConnectorPolicy, MediaAsset, Report
 
 SUBMISSION_CONNECTOR = "submission"  # the policy name that governs serving a user's own upload
 _ASSET_ID = re.compile(r"[A-Za-z0-9_][A-Za-z0-9._-]{0,127}")
@@ -24,6 +26,29 @@ def _inside(path: Path, roots: list[Path]) -> Path | None:
     if resolved.is_file() and any(resolved.is_relative_to(root.resolve()) for root in roots):
         return resolved
     return None
+
+
+@lru_cache(maxsize=256)
+def _sha256(path: Path, _version: tuple[int, ...]) -> str:
+    """Cached, so that seeking does not re-read the whole file; `_version` changes when the file does."""
+    with path.open("rb") as handle:
+        return hashlib.file_digest(handle, "sha256").hexdigest()
+
+
+def _submission_file(submission: MediaAsset, data_dir: Path, media_dir: Path) -> Path | None:
+    """The submission's own file: an upload, or the media file named by its id, holding the very
+    bytes that were submitted. Its recorded path alone does not show that the file is its own."""
+    uploads = data_dir / "uploads"
+    # A relative submission path is relative to the data directory.
+    path = _inside(data_dir / submission.path, [uploads, media_dir])
+    if path is None:
+        return None
+    named_for_it = path.parent == media_dir.resolve() and path.name == submission.id
+    if not (named_for_it or path.is_relative_to(uploads.resolve())):
+        return None
+    stat = path.stat()
+    version = (stat.st_dev, stat.st_ino, stat.st_size, stat.st_mtime_ns, stat.st_ctime_ns)
+    return path if _sha256(path, version) == submission.sha256.lower() else None
 
 
 def locate(
@@ -46,8 +71,7 @@ def locate(
             raise HTTPException(403, f"connector policy does not allow serving media from {name!r}")
     path = None
     if asset_id == submission.id:
-        # A relative submission path is relative to the data directory.
-        path = _inside(data_dir / submission.path, [data_dir / "uploads", media_dir])
+        path = _submission_file(submission, data_dir, media_dir)
     elif _ASSET_ID.fullmatch(asset_id):
         path = _inside(media_dir / asset_id, [media_dir])
     if path is None:

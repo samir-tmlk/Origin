@@ -33,6 +33,29 @@ def test_stored_entries_cannot_be_rewritten(tmp_path):
         db.execute("UPDATE events SET payload = '{}'")
 
 
+@pytest.mark.parametrize(
+    "statement",
+    [
+        "DELETE FROM events",
+        "INSERT OR REPLACE INTO events VALUES ('inv', 0, 'stage', '[]', 'x')",
+        "REPLACE INTO events VALUES ('inv', 0, 'stage', '[]', 'x')",
+        "UPDATE OR REPLACE events SET seq = 0 WHERE seq = 1",
+        "INSERT INTO events VALUES ('inv', -1, 'stage', '[]', 'x')",
+    ],
+)
+def test_stored_entries_cannot_be_removed_or_replaced(tmp_path, statement):
+    ledger = Ledger(tmp_path / "l.sqlite")
+    ledger.append("inv", "stage", {"state": "queued"})
+    ledger.append("inv", "stage", {"state": "running"})
+    before = list(ledger.read("inv"))
+
+    autocommit = sqlite3.connect(tmp_path / "l.sqlite", isolation_level=None)
+    with closing(autocommit) as db, pytest.raises(sqlite3.IntegrityError):
+        db.execute(statement)
+
+    assert list(ledger.read("inv")) == before
+
+
 def test_non_finite_numbers_are_not_recorded(tmp_path):
     ledger = Ledger(tmp_path / "l.sqlite")
     with pytest.raises(ValueError):

@@ -86,7 +86,9 @@ def _answer(report: Report, fixture: bool) -> Answer:
     if report.findings:
         lines.append("Recorded findings:")
         for finding in report.findings:
-            lines.append(f"- {finding.statement} ({finding.status.value})")
+            label = "[Interpretation by a model, not a measurement] " if finding.interpretation else ""
+            statement = " ".join(finding.statement.split())  # a line break must not shed the label
+            lines.append(f"- {label}{statement} ({finding.status.value})")
             cited += finding.evidence_ids
     if report.timeline and report.timeline.edits:
         lines.append("Detected edits: " + ", ".join(e.kind.value for e in report.timeline.edits) + ".")
