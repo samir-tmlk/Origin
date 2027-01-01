@@ -183,10 +183,86 @@ def test_footage_the_timeline_uses_was_not_removed():
                 fold(BACKWARDS, blocks, edit)
 
 
-def test_a_crop_needs_a_measurement_of_its_own():
+@pytest.mark.parametrize(
+    "matches",
+    [
+        [FIRST],
+        [FIRST, match("c2", "a", V, (0, 7), (40, 47))],  # a second copy of it
+        [FIRST, match("c2", "a", V, (7, 14), (50, 57))],  # a later passage
+    ],
+)
+def test_footage_a_cited_match_runs_through_was_not_removed(matches):
+    edit = EditOperation(
+        kind=EditKind.REMOVED,
+        source_id="a",
+        reference=span((41, 43)),
+        evidence_ids=[f"e-{m.id}" for m in matches],
+    )
+    with pytest.raises(ValueError, match="removed edit is not shown"):
+        fold(matches, edit=edit)
+
+
+def test_a_match_may_overrun_the_cut_only_where_the_timeline_shows_another_source():
+    """c1 would run on to second 10 of `a`, but the timeline has `b` from second 7."""
+    matches = [
+        match("c1", "a", V, (0, 10), (0, 10)),
+        match("c2", "b", V, (7, 12), (70, 75)),
+        match("c3", "a", V, (12, 20), (30, 38)),
+    ]
+    edit = EditOperation(
+        kind=EditKind.REMOVED, source_id="a", reference=span((7, 30)), evidence_ids=["e-c1", "e-c3"]
+    )
+
+    def block(query, source, reference, cited):
+        return Block(
+            query=span(query), source_id=source, reference=span(reference), correspondence_ids=[cited]
+        )
+
+    first, last = block((0, 7), "a", (0, 7), "c1"), block((12, 20), "a", (30, 38), "c3")
+    shown = [first, block((7, 12), "b", (70, 75), "c2"), last]
+    assert fold(matches, shown, edit).timeline.edits == [edit]
+    with pytest.raises(ValueError, match="removed edit is not shown"):
+        fold(matches, [first, Block(query=span((7, 12))), last], edit)
+
+
+def test_an_unmirrored_match_does_not_show_a_flip():
+    edit = EditOperation(kind=EditKind.MIRRORED, source_id="a", query=span((0, 7)), evidence_ids=["e-c1"])
+    with pytest.raises(ValueError, match="mirrored edit is not shown"):
+        fold([FIRST], edit=edit)
+
+
+CROP = {"from_correspondences": ["c1"], "query_seconds": [0, 7], "crop_region": [0.1, 0.1, 0.9, 0.9]}
+
+
+@pytest.mark.parametrize(
+    ("tier", "changes", "kept"),
+    [
+        (Tier.MEASURED, {}, True),
+        (Tier.OBSERVED, {}, False),
+        (Tier.MEASURED, {"crop_region": None}, False),  # a measurement, but not of the framing
+        (Tier.MEASURED, {"crop_region": [0, 0, 1, 1]}, False),  # the whole frame
+        (Tier.MEASURED, {"crop_region": [0.9, 0.1, 0.1, 0.9]}, False),
+        (Tier.MEASURED, {"crop_region": ["0", "0", "1", "0.5"]}, False),
+        (Tier.MEASURED, {"from_correspondences": ["c2"]}, False),
+        (Tier.MEASURED, {"from_correspondences": "c1"}, False),
+        (Tier.MEASURED, {"query_seconds": [0, 3]}, False),
+    ],
+)
+def test_a_crop_needs_a_measurement_of_the_framing_of_its_match(tier, changes, kept):
     edit = EditOperation(
         kind=EditKind.CROPPED, source_id="a", query=span((0, 7)), evidence_ids=["e-c1", "framing"]
     )
-    assert fold([FIRST], edit=edit, extra=[evidence("framing")]).timeline.edits == [edit]
+    framing = evidence("framing", tier).model_copy(update={"data": CROP | changes})
+    if kept:
+        assert fold([FIRST], edit=edit, extra=[framing]).timeline.edits == [edit]
+    else:
+        with pytest.raises(ValueError, match="cropped edit is not shown"):
+            fold([FIRST], edit=edit, extra=[framing])
+
+
+def test_another_copy_of_the_alignment_does_not_show_a_crop():
+    edit = EditOperation(
+        kind=EditKind.CROPPED, source_id="a", query=span((0, 7)), evidence_ids=["e-c1", "copy"]
+    )
     with pytest.raises(ValueError, match="cropped edit is not shown"):
-        fold([FIRST], edit=edit, extra=[evidence("framing", Tier.OBSERVED)])
+        fold([FIRST], edit=edit, extra=[evidence("copy")])

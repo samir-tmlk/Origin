@@ -118,8 +118,9 @@ def create_app(
     """`fixture_mode` replays a recorded report for every submission; without it, submissions are
     refused because no real pipeline is wired yet.
 
-    `media_dir` holds source media as files named by asset id. Media is served only for connectors
-    listed in `policies` (the user's upload counts as connector "submission"); none are by default.
+    `media_dir` holds source media as files named by asset id. It must not be a symlink itself: then
+    nothing in it is served. Media is served only for connectors listed in `policies` (the user's
+    upload counts as connector "submission"); none are by default.
     """
     data_dir = Path(data_dir or os.environ.get("ORIGIN_DATA_DIR") or "data")
     data_dir.mkdir(parents=True, exist_ok=True)

@@ -21,7 +21,7 @@ SUBMISSION_CONNECTOR = "submission"  # the policy name that governs serving a us
 _ASSET_ID = re.compile(r"[A-Za-z0-9_][A-Za-z0-9._-]{0,127}")
 _RANGE = re.compile(r"bytes=(\d{0,18})-(\d{0,18})", re.ASCII)
 _CHUNK = 64 * 1024
-_FOLDER = os.O_RDONLY | os.O_DIRECTORY
+_FOLDER = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW
 _FILE = os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK  # without O_NONBLOCK, a named pipe would hang
 
 
@@ -35,38 +35,36 @@ class OpenFile(NamedTuple):
         return (info.st_size, info.st_mtime_ns) == (self.size, self.modified)
 
 
-def _open(root: Path, *names: str) -> OpenFile | None:
-    """The regular file at root/names, reached one step at a time without following any symlink."""
-    folder = None
+def _open(root: Path, *names: str, sole: bool = False) -> OpenFile | None:
+    """The regular file at root/names, reached one step at a time without following any symlink, the
+    root itself included. `sole`: only if exactly this name, and no other, leads to the file."""
+    folder = descriptor = None
     try:
         folder = os.open(root, _FOLDER)
         for name in names[:-1]:
-            inner = os.open(name, _FOLDER | os.O_NOFOLLOW, dir_fd=folder)
+            inner = os.open(name, _FOLDER, dir_fd=folder)
             os.close(folder)
             folder = inner
         descriptor = os.open(names[-1], _FILE, dir_fd=folder)
+        info = os.fstat(descriptor)
+        # The listing is of the folder that was opened, whatever its path leads to by now.
+        alone = not sole or (info.st_nlink == 1 and names[-1] in os.listdir(folder))
+        if stat.S_ISREG(info.st_mode) and alone:
+            served, descriptor = descriptor, None  # from here on, the returned file closes it
+            return OpenFile(open(served, "rb"), info.st_size, info.st_mtime_ns)
     except (OSError, ValueError):
-        return None
+        pass
     finally:
-        if folder is not None:
-            os.close(folder)
-    info = os.fstat(descriptor)
-    if not stat.S_ISREG(info.st_mode):
-        os.close(descriptor)
-        return None
-    return OpenFile(open(descriptor, "rb"), info.st_size, info.st_mtime_ns)
+        for opened in (folder, descriptor):
+            if opened is not None:
+                os.close(opened)
+    return None
 
 
 def _own_file(media_dir: Path, asset_id: str) -> OpenFile | None:
     """The regular file stored under exactly this name. A symlink, a hard link or a differently cased
     name can open another asset's bytes, which the checks on this asset id say nothing about."""
-    file = _open(media_dir, asset_id)
-    if file is None:
-        return None
-    if os.fstat(file.handle.fileno()).st_nlink == 1 and asset_id in os.listdir(media_dir):
-        return file
-    file.handle.close()
-    return None
+    return _open(media_dir, asset_id, sole=True)
 
 
 _digests: dict[tuple[int, ...], str] = {}  # so that seeking does not re-read the whole file
@@ -89,7 +87,8 @@ def _sha256(file: OpenFile) -> str | None:
 def _submission_file(submission: MediaAsset, data_dir: Path, media_dir: Path) -> OpenFile | None:
     """The submission's own file: an upload, or the media file named by its id, holding the very
     bytes that were submitted. Its recorded path alone does not show that the file is its own."""
-    uploads, media = (data_dir / "uploads").resolve(), media_dir.resolve()
+    # The folders themselves are not resolved: one replaced by a symlink then contains nothing.
+    uploads, media = data_dir.resolve() / "uploads", media_dir.parent.resolve() / media_dir.name
     try:
         # A relative submission path is relative to the data directory.
         path = (data_dir / submission.path).resolve(strict=True)

@@ -282,6 +282,16 @@ def test_sound_matched_over_part_of_a_block_is_exported_only_there():
     assert not sound[2].effects  # five seconds of source in five seconds: no speed change
 
 
+@pytest.mark.parametrize("seconds", [7.063, 7.007, 6.95])
+def test_a_slight_speed_change_is_exported(seconds):
+    report = _fixture.load()
+    report.timeline.blocks[0].reference = Interval(start=40, end=40 + seconds)
+    timeline = otio.adapters.read_from_string(to_otio(report, True), adapter_name="otio_json")
+    changed, plain = list(timeline.video_tracks()[0])[:2]
+    assert changed.duration().to_seconds() * changed.effects[0].time_scalar == pytest.approx(seconds)
+    assert not plain.effects
+
+
 def media_app(tmp_path, asset_id):
     """An app that may serve `asset_id`: the submission's upload, or the media file of a source."""
     path = tmp_path / ("uploads" if asset_id == "sub" else "media") / asset_id
@@ -315,6 +325,16 @@ def test_a_file_swapped_for_a_symlink_before_it_is_opened_is_refused(tmp_path, m
         response = client.get(f"/investigations/inv/media/{asset_id}")
     assert path.is_symlink()
     assert response.status_code == 404
+
+
+@pytest.mark.parametrize("asset_id", ["sub", "a"])
+def test_a_storage_folder_replaced_by_a_symlink_is_not_followed(tmp_path, asset_id):
+    path, app = media_app(tmp_path, asset_id)
+    with TestClient(app) as client:
+        assert client.get(f"/investigations/inv/media/{asset_id}").status_code == 200
+        path.parent.rename(tmp_path / "outside")
+        path.parent.symlink_to(tmp_path / "outside")
+        assert client.get(f"/investigations/inv/media/{asset_id}").status_code == 404
 
 
 def test_a_folder_swapped_for_a_symlink_is_not_followed(tmp_path):

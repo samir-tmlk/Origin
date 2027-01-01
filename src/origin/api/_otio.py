@@ -77,7 +77,8 @@ def _track(report: Report, kind: str, audio: bool, rate: float) -> otio.schema.T
             metadata={"origin": origin},
         )
         speed = (reference.end - reference.start) / (last - first)
-        if abs(speed - 1) > 0.01:
+        # A slight change adds up over a long clip, so only floating-point noise is left out.
+        if abs(speed - 1) > 1e-6:
             clip.effects.append(otio.schema.LinearTimeWarp(time_scalar=speed))
         if lead > 0:
             track.append(_gap(lead, rate))
