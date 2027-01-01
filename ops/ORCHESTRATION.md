@@ -2,6 +2,9 @@
 
 `./start.sh` starts or resumes it. Read `ops/run/STATUS.md` for progress and `ops/run/INBOX.md` for questions.
 
+Progress page, for phone or computer: https://samir-tmlk.github.io/Origin/
+It is fed by `ops/conductor/board.py`, which `start.sh` launches. Stop it with `pkill -f ops.conductor.board`.
+
 ## One task
 
 ```mermaid
@@ -16,6 +19,7 @@ flowchart LR
   M -->|pass| D[main]
 ```
 
+From the third review round, an arbiter decides which findings must block; the rest go to `ops/run/followups.md`.
 Three failures move the task to a stronger model. When every model has failed, it is parked, you are notified,
 and other tasks carry on.
 
