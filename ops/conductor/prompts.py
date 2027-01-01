@@ -49,6 +49,8 @@ REQUEST
 def reviewer(task, brief, diff, paths):
     return f"""Review task {task}. Assume it is wrong until the code shows otherwise. Edit nothing.
 You see only the brief and the diff, on purpose: judge the code, not its author's account of it.
+Acceptance tests under tests/acceptance were written by a separate test writer. They are not part of this
+diff or of the builder's paths; read them in the checkout if useful.
 Look for unmet acceptance criteria, hardcoded or faked results, code that special-cases tests, silent
 fallbacks, unsafe handling of external input, and claims stronger than their evidence.
 "blocking" means the brief is not met or a user would be misled. Style is never blocking.

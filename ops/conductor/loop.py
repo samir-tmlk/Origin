@@ -1,5 +1,6 @@
 """Task pipeline: tests first, build, gates, blind review, arbitration, merge. Resumable at every phase."""
 
+import fcntl
 import json
 import os
 import re
@@ -29,6 +30,18 @@ def parse(text):
     except json.JSONDecodeError:
         return None
     return value if isinstance(value, dict) else None
+
+
+def runner_lock(state_dir: Path):
+    """The open lock file if no runner holds it, else None. The lock ends with the process."""
+    state_dir.mkdir(parents=True, exist_ok=True)
+    handle = (state_dir / "runner.lock").open("a+")
+    try:
+        fcntl.flock(handle, fcntl.LOCK_EX | fcntl.LOCK_NB)
+    except BlockingIOError:
+        handle.close()
+        return None
+    return handle
 
 
 class Conductor:
@@ -177,7 +190,8 @@ class Conductor:
 
     def review(self, task, cwd, brief, builder_model):
         """Blind reviewers from other vendors. Returns blocking findings with ids."""
-        diff = gates.git(cwd, "diff", "main...HEAD", "--", ".", ":(exclude)uv.lock", ":(exclude)*package-lock.json")
+        diff = gates.git(cwd, "diff", "main...HEAD", "--", ".", ":(exclude)uv.lock", ":(exclude)*package-lock.json",
+                         ":(exclude)tests/acceptance")  # the test writer's files, not the builder's work
         if len(diff) > DIFF_CAP:
             diff = diff[:DIFF_CAP] + "\n[diff truncated: read the remaining files in the checkout]"
         seats = ["reviewer", "second_reviewer"] if task.get("core") else ["reviewer"]
@@ -186,14 +200,18 @@ class Conductor:
             # a second seat prefers a third vendor, and settles for any vendor except the builder's
             third = self.candidates(seat, used)
             exclude = used if third else {self.vendor(builder_model)}
-            for _ in range(2):
+            unreadable: set[str] = set()
+            while True:
+                names = [m for m in self.candidates(seat, exclude) if m not in unreadable]
+                if not names:
+                    raise Parked(f"{seat}: no model returned a readable verdict.")
                 name, reply = self.ask(task["id"], seat, prompts.reviewer(task["id"], brief, diff, task["paths"]),
-                                       cwd, not_vendors=exclude)
+                                       cwd, model=names[0], not_vendors=exclude)
+                self.discard(cwd)  # a reviewer changes nothing
                 verdict = parse(reply.text)
                 if verdict is not None and isinstance(verdict.get("findings"), list):
                     break
-            else:
-                raise Parked(f"{seat} never returned a readable verdict.")
+                unreadable.add(name)
             used.add(self.vendor(name))
             found = [f for f in verdict["findings"] if isinstance(f, dict) and f.get("severity") == "blocking"]
             blocking += [{"id": f"R{number}-{i}", **f} for i, f in enumerate(found, 1)]
@@ -208,25 +226,42 @@ class Conductor:
         ], indent=1)
         _name, reply = self.ask(task["id"], "arbiter", prompts.arbiter(task["id"], brief, case), cwd,
                                 not_vendors=(self.vendor(builder_model),))
+        self.discard(cwd)  # the work under dispute is committed; an arbiter changes nothing
         ruling = parse(reply.text) or {}
         return {str(i) for i in ruling.get("overturned", [])}
+
+    def settle(self, task, cwd, brief, builder_model, findings):
+        """Fresh reviewers can object forever. From round three, an arbiter keeps only what must block."""
+        why = "Late review round. Uphold only if merging as it is would fail the brief or mislead a user."
+        overturned = self.arbitrate(task, cwd, brief, builder_model,
+                                    [{"id": f["id"], "why": why} for f in findings], findings)
+        with self.lock, (self.state_dir / "followups.md").open("a") as f:
+            for finding in findings:
+                if finding["id"] in overturned:
+                    f.write(f"- {task['id']}: {str(finding.get('claim'))[:400]}\n")
+        return [x for x in findings if x["id"] not in overturned]
 
     def merge(self, task, cwd):
         """Test the merged result first, then fast-forward main to exactly what was tested."""
         with self.merge_lock:
-            done = subprocess.run(["git", "merge", "--no-edit", "main"], cwd=cwd, capture_output=True, check=False)
-            if done.returncode:
-                gates.git(cwd, "merge", "--abort", check=False)
-                return "Merging main into your branch conflicts. Main changed under you."
-            failure = self.verify(task, cwd)
-            if failure:
-                return f"Checks fail once merged with main:\n{failure}"
-            if gates.leaked_secret(self.root, cwd, "main..HEAD"):
-                gates.git(cwd, "reset", "-q", "--hard", "main")  # drop the history that holds it
-                return "An API key was committed, so your branch was reset. Read keys from the environment."
-            gates.git(self.root, "merge", "-q", "--ff-only", f"lane/{task['id']}")
-            self.publish()
-        return ""
+            for _ in range(3):  # main can move while the checks run
+                done = subprocess.run(["git", "merge", "--no-edit", "main"], cwd=cwd, capture_output=True,
+                                      check=False)
+                if done.returncode:
+                    gates.git(cwd, "merge", "--abort", check=False)
+                    return "Merging main into your branch conflicts. Main changed under you."
+                failure = self.verify(task, cwd)
+                if failure:
+                    return f"Checks fail once merged with main:\n{failure}"
+                if gates.leaked_secret(self.root, cwd, "main..HEAD"):
+                    gates.git(cwd, "reset", "-q", "--hard", "main")  # drop the history that holds it
+                    return "An API key was committed, so your branch was reset. Read keys from the environment."
+                forward = subprocess.run(["git", "merge", "-q", "--ff-only", f"lane/{task['id']}"],
+                                         cwd=self.root, capture_output=True, check=False)
+                if not forward.returncode:
+                    self.publish()
+                    return ""
+        return "Could not merge: main kept moving or has uncommitted changes."
 
     def publish(self):
         """Keep GitHub current. A failed push never undoes a merge."""
@@ -286,6 +321,10 @@ class Conductor:
     def run_task(self, task_id):
         task, state = self.tasks[task_id], self.of(task_id)
         cwd = self.checkout(task_id)
+        if state["phase"] == "tests":  # interrupted while writing them: half a test suite is not one
+            self.discard(cwd)
+        elif state["phase"] == "build" and state["attempts"]:
+            state["attempts"] -= 1  # an interrupted attempt does not count
         brief = (cwd / task["brief"]).read_text()
         ladder = self.config["roles"][task["builder"]]
         test_dir = self.test_dir(task_id)
@@ -338,13 +377,13 @@ class Conductor:
             failure = self.verify(task, cwd)
             disputes = [d for d in (parse(reply.text) or {}).get("dispute", []) if isinstance(d, dict)]
             if failure:
+                self.commit(cwd, f"{task_id}: work in progress ({name})")
                 tests = [d for d in disputes if str(d.get("id", "")).startswith("test:")]
                 if tests and self.arbitrate(task, cwd, brief, name, tests, []):
                     gates.git(cwd, "rm", "-rqf", test_dir)
                     self.commit(cwd, f"{task_id}: drop acceptance tests overturned by arbiter")
                     self.log(task_id, "tests_overturned")
                 state["feedback"] = f"Checks failed:\n{failure}"
-                self.commit(cwd, f"{task_id}: work in progress ({name})")
                 self.log(task_id, "checks_failed", why=failure[-300:])
                 continue
 
@@ -355,6 +394,9 @@ class Conductor:
             if findings and disputes:
                 overturned = self.arbitrate(task, cwd, brief, name, disputes, findings)
                 findings = [f for f in findings if f["id"] not in overturned]
+            state["reviews"] = state.get("reviews", 0) + 1
+            if findings and state["reviews"] >= 3:
+                findings = self.settle(task, cwd, brief, name, findings)
             if findings:
                 state["feedback"] = "Blocking review findings:\n" + json.dumps(findings, indent=1)
                 self.log(task_id, "review_rejected", count=len(findings))

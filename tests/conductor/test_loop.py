@@ -13,7 +13,7 @@ import pytest
 
 from ops.conductor import gates, improve
 from ops.conductor.agents import Reply, command
-from ops.conductor.loop import Conductor, parse
+from ops.conductor.loop import Conductor, parse, runner_lock
 
 CONFIG = {
     "run": {"concurrency": 1, "max_attempts": 2, "call_timeout_min": 1},
@@ -298,6 +298,46 @@ def test_a_milestone_can_notify_the_person(repo):
     script = Script()
     conduct(repo, script, notify="add your credits")
     assert ("human", "add your credits") in script.calls
+
+
+def test_interrupted_test_writing_is_redone(repo):
+    c = Conductor(repo, config=CONFIG, plan=[TASK], run_agent=Script(), sleep=lambda s: None)
+    half = c.checkout("T1") / "tests" / "acceptance" / "t1"
+    half.mkdir(parents=True)
+    (half / "test_half.py").write_text("def test_")
+    c.of("T1")["phase"] = "tests"
+    c.run(only={"T1"})
+    assert c.of("T1")["phase"] == "merged"
+    assert not on_main(repo, "tests/acceptance/t1/test_half.py")
+
+
+def test_a_silent_reviewer_is_replaced_not_trusted(repo):
+    script = Script(reviewer=[lambda cwd: Reply(False, "agy: no output produced"), DEFAULTS["reviewer"]])
+    assert conduct(repo, script).of("T1")["phase"] == "merged"
+    assert [m for r, m in script.calls if r == "reviewer"] == ["neon", "astra"]
+
+
+def test_reviewer_is_not_shown_the_test_writers_files_as_the_builders(repo):
+    script = Script()
+    conduct(repo, script)
+    assert all("assert f() == 1" not in p for r, p in script.prompts if r == "reviewer")
+
+
+def test_endless_objections_are_settled_by_an_arbiter(repo):
+    bad = lambda cwd: json_reply(findings=[{"severity": "blocking", "claim": "one more thing"}])
+    script = Script(reviewer=[bad], arbiter=[lambda cwd: json_reply(overturned=["R1-1"])])
+    c = conduct(repo, script)
+    assert c.of("T1")["phase"] == "merged" and c.of("T1")["reviews"] == 3
+    assert "one more thing" in (c.state_dir / "followups.md").read_text()
+
+
+def test_only_one_runner_at_a_time(tmp_path):
+    first = runner_lock(tmp_path)
+    assert first and runner_lock(tmp_path) is None
+    first.close()
+    again = runner_lock(tmp_path)
+    assert again
+    again.close()
 
 
 def test_parse_takes_the_last_block_and_rejects_prose():
