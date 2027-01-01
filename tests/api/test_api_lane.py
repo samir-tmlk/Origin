@@ -12,16 +12,20 @@ from origin.api import _fixture, _media, create_app
 from origin.api._guards import check_public_url
 from origin.api._otio import to_otio
 from origin.contracts import (
+    Block,
     ConnectorPolicy,
     Correspondence,
     Finding,
     Interval,
     Investigation,
+    LedgerEvent,
     MediaAsset,
     Modality,
+    Report,
     Source,
     Status,
     Tier,
+    Timeline,
 )
 from origin.ledger import Ledger, fold_report
 
@@ -107,6 +111,44 @@ def test_a_recorded_submission_is_labelled_even_without_the_pipelines_mark(tmp_p
     with TestClient(create_app(data_dir=tmp_path, ledger=ledger, fixture_mode=False)) as client:
         response = client.get(f"/investigations/{investigation.id}")
     assert response.headers["x-origin-fixture"] == "true"
+
+
+def test_resuming_after_an_initial_timeline_rebuilds_the_recorded_report(tmp_path):
+    path = tmp_path / "ledger.sqlite"
+    ledger = Ledger(path)
+    recorded = _fixture.load()
+    inv = _fixture.start(ledger, recorded)
+    initial = Timeline(
+        submission_asset_id=inv.submission.id,
+        duration=inv.submission.duration,
+        blocks=[Block(query=Interval(start=0, end=inv.submission.duration))],
+    )
+    ledger.append(inv.id, "timeline", initial.model_dump(mode="json"))
+    prefix = list(ledger.read(inv.id))
+    assert fold_report(prefix).timeline == initial
+    _fixture.replay(ledger, inv.id, recorded)
+
+    url = f"/investigations/{inv.id}"
+    with TestClient(create_app(data_dir=tmp_path, ledger=Ledger(path), fixture_mode=False)) as client:
+        stream = client.get(f"{url}/events", headers={"Last-Event-ID": str(prefix[-1].seq)})
+        response = client.get(url)
+    for result in (stream, response):
+        assert result.status_code == 200
+        assert result.headers["x-origin-fixture"] == "true"
+    events = prefix + [
+        LedgerEvent.model_validate_json(line[6:])
+        for line in stream.text.splitlines()
+        if line.startswith("data: ")
+    ]
+    assert events == list(ledger.read(inv.id))
+    assert [Timeline.model_validate(e.payload) for e in events if e.kind == "timeline"] == [
+        initial,
+        recorded.timeline,
+    ]
+    expected = recorded.model_copy(
+        update={"investigation": inv.model_copy(update={"state": recorded.investigation.state})}
+    )
+    assert fold_report(events) == Report.model_validate_json(response.content) == expected
 
 
 def test_the_event_stream_follows_a_run_until_it_ends(tmp_path):
