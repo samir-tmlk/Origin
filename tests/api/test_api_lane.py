@@ -80,6 +80,35 @@ def test_oversized_body_is_refused_with_or_without_a_declared_length(tmp_path):
     assert streamed.status_code == 413
 
 
+URL = ("url", (None, "https://93.184.216.34/clip.mp4"))
+
+
+@pytest.mark.parametrize(
+    ("parts", "status"),
+    [
+        ([URL], 202),
+        ([URL, ("other", ("a", b"x" * 100))], 413),
+        ([("url", ("a", b"x" * 100))], 413),
+        ([URL, ("other", ("a", b"x"))], 400),
+        ([URL, ("other", (None, "x" * 100))], 400),
+        ([URL, URL], 400),
+        ([("url", ("a", b"x"))], 400),
+    ],
+)
+def test_no_field_gets_around_the_upload_limit(tmp_path, parts, status):
+    with TestClient(create_app(data_dir=tmp_path, max_upload_bytes=10)) as client:
+        assert client.post("/investigations", files=parts).status_code == status
+
+
+def test_a_recorded_submission_is_labelled_even_without_the_pipelines_mark(tmp_path):
+    ledger = Ledger(tmp_path / "ledger.sqlite")
+    investigation = _fixture.load().investigation
+    ledger.append(investigation.id, "stage", {"investigation": investigation.model_dump(mode="json")})
+    with TestClient(create_app(data_dir=tmp_path, ledger=ledger, fixture_mode=False)) as client:
+        response = client.get(f"/investigations/{investigation.id}")
+    assert response.headers["x-origin-fixture"] == "true"
+
+
 def test_the_event_stream_follows_a_run_until_it_ends(tmp_path):
     ledger = Ledger(tmp_path / "ledger.sqlite")
     seed(ledger)

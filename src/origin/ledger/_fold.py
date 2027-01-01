@@ -24,6 +24,12 @@ from origin.contracts import (
     Timeline,
 )
 
+from ._edits import shows_edit
+from ._matches import rests_on, shows, source_time
+
+# The digest of a recorded submission. A real one is 64 hex digits, so no analysed video has this.
+FIXTURE_DIGEST = "fixture"
+
 # Only aligned media gives exact times, which is what a block or a detected edit states.
 _EXACT = (Tier.MEASURED,)
 # A model that watched a video can say what it shows, at approximate times.
@@ -32,37 +38,17 @@ _WATCHED = (Tier.MEASURED, Tier.OBSERVED)
 _ANY_SUPPORT = (Tier.MEASURED, Tier.OBSERVED, Tier.REPORTED)
 
 
-def _source_time(match: Correspondence, t: float) -> float:
-    rate = (match.reference.end - match.reference.start) / (match.query.end - match.query.start)
-    return max(match.reference.start + (t - match.query.start) * rate, 0.0)
-
-
-def _shows(match: Correspondence, block: Block) -> bool:
-    """The match spans the whole block and puts it at the block's source interval."""
-    query, reference = block.query, block.reference
-    return (
-        match.query.start <= query.start + EPSILON
-        and match.query.end >= query.end - EPSILON
-        and abs(_source_time(match, query.start) - reference.start) <= EPSILON
-        and abs(_source_time(match, query.end) - reference.end) <= EPSILON
-    )
-
-
 def _hears(match: Correspondence, query: Interval, reference: Interval) -> bool:
     """The source interval lies in what the match places inside the block; sound may fill only part."""
     start, end = max(query.start, match.query.start), min(query.end, match.query.end)
     if end <= start:
         return False
-    first, last = _source_time(match, start), _source_time(match, end)
+    first, last = source_time(match, start), source_time(match, end)
     return (
         reference.start >= first - EPSILON
         and reference.end <= last + EPSILON
         and min(reference.end, last) > max(reference.start, first)
     )
-
-
-def _rests_on(report: Report, evidence_ids: list[str], tiers: tuple[Tier, ...]) -> bool:
-    return any(e.id in evidence_ids and e.tier in tiers for e in report.evidence)
 
 
 def _cited_matches(report: Report, block: Block, modality: Modality) -> list[Correspondence]:
@@ -72,7 +58,7 @@ def _cited_matches(report: Report, block: Block, modality: Modality) -> list[Cor
         for match in report.correspondences
         if match.id in block.correspondence_ids
         and match.modality is modality
-        and _rests_on(report, match.evidence_ids, _EXACT)
+        and rests_on(report, match.evidence_ids, _EXACT)
     ]
 
 
@@ -108,28 +94,34 @@ def _check_blocks(report: Report, timeline: Timeline) -> None:
         if missing := [i for i in block.correspondence_ids if i not in known]:
             raise ValueError(f"{at} cites unknown correspondence ids: {missing}")
         if block.source_id is not None and not any(
-            m.source_id == block.source_id and _shows(m, block)
+            m.source_id == block.source_id and shows(m, block.query, block.reference)
             for m in _cited_matches(report, block, Modality.VISUAL)
         ):
             raise ValueError(f"{at}: no cited visual match measures its picture source")
         if block.audio_source_id is None or sound_match(report, block):
             continue
-        # Sound said to run with its own picture is kept only where no sound was matched at all. That
-        # does not measure the sound: `sound_match` is None for it, and the export leaves it out.
+        # The recorded fixture says of one block that its sound runs with its picture, without a match.
+        # Only a recording may: `sound_match` is None for it, and the export leaves the sound out.
+        recording = submission.sha256 == FIXTURE_DIGEST
         with_picture = (block.audio_source_id, block.audio_reference) == (block.source_id, block.reference)
-        if not with_picture or _sound_was_matched(report, block):
+        if not (recording and with_picture) or _sound_was_matched(report, block):
             raise ValueError(f"{at}: no cited audio match measures its sound source")
 
 
 def _check_support(report: Report) -> None:
     """No claim is stronger than its best evidence."""
+    for match in report.correspondences:
+        if not rests_on(report, match.evidence_ids, _WATCHED):
+            raise ValueError(f"match {match.id!r} cites no evidence that can establish it")
     for edit in report.timeline.edits if report.timeline else []:
         # Reading subtitles takes a model. Every other edit, and any place in a source, is arithmetic.
         read = edit.kind is EditKind.SUBTITLE_MISMATCH and edit.reference is None
-        if not _rests_on(report, edit.evidence_ids, _WATCHED if read else _EXACT):
+        if not rests_on(report, edit.evidence_ids, _WATCHED if read else _EXACT):
             raise ValueError(f"the {edit.kind.value} edit cites no evidence that can establish it")
+        if not shows_edit(report, edit):
+            raise ValueError(f"the {edit.kind.value} edit is not shown by the matches it cites")
     for finding in report.findings:
-        if finding.status is not Status.INSUFFICIENT and not _rests_on(
+        if finding.status is not Status.INSUFFICIENT and not rests_on(
             report, finding.evidence_ids, _ANY_SUPPORT
         ):
             raise ValueError(f"finding {finding.id!r} is {finding.status.value} on inferred evidence alone")
@@ -137,10 +129,10 @@ def _check_support(report: Report) -> None:
         name = f"edge {edge.from_source_id!r} to {edge.to_source_id!r}"
         # Shared footage has to be seen; a publisher's word can place two videos at one event.
         tiers = _ANY_SUPPORT if edge.relation == "same_event" else _WATCHED
-        if not _rests_on(report, edge.evidence_ids, tiers):
+        if not rests_on(report, edge.evidence_ids, tiers):
             raise ValueError(f"{name} cites no evidence that can establish {edge.relation}")
         directed = edge.directed or edge.relation == "derived_from"
-        if directed and not _rests_on(report, edge.direction_evidence_ids, _ANY_SUPPORT):
+        if directed and not rests_on(report, edge.direction_evidence_ids, _ANY_SUPPORT):
             raise ValueError(f"{name} has its direction on inferred evidence alone")
 
 

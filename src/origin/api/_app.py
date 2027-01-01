@@ -15,7 +15,7 @@ from starlette.concurrency import run_in_threadpool
 from starlette.datastructures import MutableHeaders, UploadFile
 
 from origin.contracts import ConnectorPolicy, Investigation, LedgerEvent, Report, ports
-from origin.ledger import Ledger, fold_report
+from origin.ledger import FIXTURE_DIGEST, Ledger, fold_report
 
 from . import _fixture, _media, _otio
 from ._guards import LimitBody, check_public_url
@@ -66,7 +66,13 @@ class _MarkFixture:
 
 
 def _is_fixture(events: list[LedgerEvent]) -> bool:
-    return any(e.kind == "stage" and e.payload.get("fixture") is True for e in events)
+    """Marked by the fake pipeline, or about the recorded submission, which the fold makes allowance for."""
+    return any(
+        e.payload.get("fixture") is True
+        or e.payload.get("investigation", {}).get("submission", {}).get("sha256") == FIXTURE_DIGEST
+        for e in events
+        if e.kind == "stage"
+    )
 
 
 def _latest_state(events: list[LedgerEvent], state: str | None = None) -> str | None:
@@ -147,17 +153,21 @@ def create_app(
     @app.post("/investigations", status_code=202)
     async def submit(request: Request, background: BackgroundTasks) -> Investigation:
         async with request.form(max_files=1, max_fields=4) as form:
-            file, url = form.get("file"), form.get("url")
-            if (file is None) == (url is None):
-                raise HTTPException(400, "send exactly one of `file` or `url`")
-            if file is not None:
-                if not isinstance(file, UploadFile) or not file.size:
+            fields = form.multi_items()
+            # Whatever its field is called, an upload counts against the limit.
+            if any(isinstance(value, UploadFile) and value.size > max_upload for _, value in fields):
+                raise HTTPException(413, f"upload is larger than {max_upload} bytes")
+            if len(fields) != 1 or fields[0][0] not in ("file", "url"):
+                raise HTTPException(400, "send exactly one of `file` or `url`, and nothing else")
+            name, value = fields[0]
+            if name == "file":
+                if not isinstance(value, UploadFile) or not value.size:
                     raise HTTPException(400, "`file` must be a non-empty upload")
-                if file.size > max_upload:
-                    raise HTTPException(413, f"upload is larger than {max_upload} bytes")
+            elif not isinstance(value, str):
+                raise HTTPException(400, "`url` must be text")
             else:
                 try:
-                    await run_in_threadpool(check_public_url, str(url))
+                    await run_in_threadpool(check_public_url, value)
                 except ValueError as error:
                     raise HTTPException(400, str(error)) from error
         if recorded is None:
