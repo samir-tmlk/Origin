@@ -8,6 +8,7 @@ import pytest
 
 from origin.contracts import Fingerprint, MediaAsset, Modality
 from origin.fingerprint import Fingerprinter, Index, printer
+from origin.fingerprint.index import _audio_votes
 
 
 def visual(seed, n=8, asset_id="a", mirrored=False):
@@ -94,6 +95,34 @@ def test_a_static_source_gets_one_vote_per_frame(tmp_path):
     index.add("a-frozen", [visual(1).model_copy(update={"hashes": query.hashes[:1] * 8})])
     index.add("b-two-frames", [visual(1, n=2)])
     assert index.candidates([query]) == ["b-two-frames", "a-frozen"]
+
+
+def test_a_repeating_landmark_counts_once_across_neighbouring_slots(tmp_path):
+    """One hash every 0.05 s lines up in both slots of a window. Half a query must still score as half."""
+    index, n = Index(tmp_path), 40
+    times = [i / 20 for i in range(n)]
+    query = Fingerprint(asset_id="a", modality=Modality.AUDIO, times=times, hashes=["1"] * 20 + ["2"] * 20)
+    index.add("a-half", [query.model_copy(update={"hashes": ["1"] * 20 + ["3"] * 20})])
+    index.add("b-whole", [query])
+    with index._open() as db:
+        assert dict(_audio_votes(db, query)) == {"a-half": 20, "b-whole": 40}
+    assert index.candidates([query]) == ["b-whole", "a-half"]
+
+
+def test_sources_sharing_part_of_a_steady_sound_rank_below_the_whole(tmp_path):
+    """The query is 3 s of 500 Hz, then 2 s of 1000 Hz. Five of the 20 distractors share only the first tone."""
+    def prints(name, first, second):
+        path = tmp_path / f"{name}.flac"  # FFmpeg takes a WAV this regular for MPEG-TS
+        ffmpeg("-f", "lavfi", "-i", f"aevalsrc='sin(2*PI*t*if(lt(t,3),{first},{second}))/2':d=5:s=16000", path)
+        return Fingerprinter().fingerprint(asset(path, 5))
+
+    index = Index(tmp_path / "index")
+    for i in range(20):
+        index.add(f"distractor-{i:02}", prints(i, 500 if i < 5 else 1400 + 200 * i, 1500 + 200 * i))
+    index.add("source", prints("source", 500, 1000))
+    found = index.candidates(prints("query", 500, 1000))
+    assert found[0] == "source"
+    assert set(found[1:6]) == {f"distractor-{i:02}" for i in range(5)}
 
 
 def test_landmarks_do_not_depend_on_block_size(monkeypatch):

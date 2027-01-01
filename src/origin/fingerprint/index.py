@@ -75,7 +75,7 @@ class Index:
                     continue
                 votes = _visual_votes if fp.modality is Modality.VISUAL else _audio_votes
                 for source_id, count in votes(db, fp):
-                    share = min(1.0, count / len(fp.hashes))
+                    share = count / len(fp.hashes)
                     scores[source_id][fp.modality] = max(share, scores[source_id].get(fp.modality, 0.0))
         ranked = sorted(scores, key=lambda source_id: (-sum(scores[source_id].values()), source_id))
         return ranked[: max(limit, 0)]
@@ -138,18 +138,16 @@ def _audio_votes(db: sqlite3.Connection, query: Fingerprint) -> Iterator[tuple[s
     db.execute("CREATE TEMP TABLE IF NOT EXISTS wanted (n INTEGER PRIMARY KEY, hash TEXT, time REAL)")
     db.execute("DELETE FROM wanted")
     db.executemany("INSERT INTO wanted (hash, time) VALUES (?, ?)", zip(query.hashes, query.times))
-    # The cast truncates towards zero, so offsets are shifted to be positive first.
-    rows = db.execute(
-        """SELECT print_id, CAST((l.time - w.time) / ? + 1e9 AS INTEGER) AS slot, COUNT(DISTINCT w.n)
-           FROM wanted w CROSS JOIN landmarks l ON l.hash = w.hash GROUP BY print_id, slot""",
-        (AUDIO_SLOT,),
+    # The cast truncates towards zero, so offsets are shifted to be positive first. Slots overlap by half, for
+    # the same reason as above. Counting per overlapping slot, rather than adding neighbours up afterwards,
+    # keeps a landmark that repeats in a steady sound to one vote.
+    yield from db.execute(
+        """SELECT source_id, MAX(votes) FROM (
+               SELECT print_id, CAST((l.time - w.time) / ? + 1e9 AS INTEGER) - back AS slot,
+                      COUNT(DISTINCT w.n) AS votes
+               FROM wanted w CROSS JOIN landmarks l ON l.hash = w.hash
+                    CROSS JOIN (SELECT 0 AS back UNION ALL SELECT 1)
+               GROUP BY print_id, slot
+           ) JOIN prints ON id = print_id GROUP BY print_id HAVING MAX(votes) >= ?""",
+        (AUDIO_SLOT, MIN_LANDMARKS),
     )
-    votes: dict[int, dict[int, int]] = defaultdict(dict)
-    for print_id, slot, count in rows:
-        votes[print_id][slot] = count
-    for print_id, its_votes in votes.items():
-        # Two neighbouring slots together, for the same reason as above.
-        best = max(count + its_votes.get(slot + 1, 0) for slot, count in its_votes.items())
-        if best >= MIN_LANDMARKS:
-            source_id, = db.execute("SELECT source_id FROM prints WHERE id = ?", (print_id,)).fetchone()
-            yield source_id, best
