@@ -294,6 +294,12 @@ def test_a_committed_key_is_never_merged_or_pushed(repo):
     assert head(bare) in ("", head(repo))
 
 
+def test_a_milestone_can_notify_the_person(repo):
+    script = Script()
+    conduct(repo, script, notify="add your credits")
+    assert ("human", "add your credits") in script.calls
+
+
 def test_parse_takes_the_last_block_and_rejects_prose():
     assert parse('```json\n{"a":1}\n```\n```json\n{"a":2}\n```') == {"a": 2}
     assert parse("approve") is None

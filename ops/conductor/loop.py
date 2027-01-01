@@ -252,6 +252,8 @@ class Conductor:
 
     def after_merge(self, task):
         """Steps such as downloading the corpus, which must outlive the checkout."""
+        if task.get("notify"):
+            self.ask_human(task["id"], task["notify"])
         cwd = self.worktrees / task["id"]  # never self.root: its environment is running this code
         for command in task.get("after_merge", []):
             python = gates.fresh_venv(cwd)

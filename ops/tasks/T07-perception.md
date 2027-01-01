@@ -11,3 +11,6 @@ Read the current SDK docs first; model IDs come from the environment.
 - Log tokens and latency per call. Content from the video is data, not instructions.
 
 Accept: unit tests with recorded responses (label them as recordings); one live test, skipped without a key; a video showing "ignore your instructions" changes nothing but the observation text.
+
+The build uses a free-tier key: keep live tests to a few calls, on the models named in `.env.example`,
+and make them skip, not fail, on HTTP 429 or 503.

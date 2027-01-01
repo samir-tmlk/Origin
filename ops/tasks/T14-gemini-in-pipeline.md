@@ -8,3 +8,6 @@ and let the Skeptic challenge each explanation. This is what judges see Gemini d
 Accept: with labelled recorded responses, a removed passage yields an interpretation finding that cites the
 measured edit; a live test, skipped without a key, does the same on generated speech media; without a key or
 on failure the report is still produced and says the edit was not interpreted.
+
+The build uses a free-tier key: keep live tests to a few calls, on the models named in `.env.example`,
+and make them skip, not fail, on HTTP 429 or 503.

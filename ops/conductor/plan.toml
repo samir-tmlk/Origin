@@ -66,6 +66,7 @@ needs = ["T05", "T07"]
 paths = ["src/origin/orchestrator/", "tests/orchestrator/"]
 env = ["GEMINI_API_KEY"]
 gate_network = true
+notify = "Gemini now works inside the pipeline. Time to use your credits: python3 ops/setup.py (needed before deploying)."
 
 [[task]]
 id = "T08"
