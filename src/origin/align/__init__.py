@@ -1,1 +1,5 @@
-"""Lane package. Owner: see ops/owners.json."""
+"""Alignment and reconstruction. Implements `ports.Aligner`."""
+
+from .aligner import Aligner
+
+__all__ = ["Aligner"]

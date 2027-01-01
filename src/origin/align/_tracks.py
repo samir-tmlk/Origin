@@ -1,0 +1,255 @@
+"""One query fingerprint against one reference fingerprint of the same modality.
+
+Both track types answer the same questions about a line `reference = offset + speed * query`, so
+the line search in `_lines` does not care whether it is looking at picture or sound.
+"""
+
+from dataclasses import dataclass
+
+import numpy as np
+
+from origin.contracts import Fingerprint
+
+NEIGHBOURHOOD = 3.0  # seconds either side of a match in which the same content must not recur
+
+
+@dataclass(frozen=True)
+class Line:
+    track: int
+    speed: float
+    offset: float
+
+    def at(self, t):
+        return self.offset + self.speed * t
+
+
+@dataclass(frozen=True)
+class Measurement:
+    score: float
+    accepted: bool
+    data: dict
+
+
+def _step(times: np.ndarray, default: float) -> float:
+    """Typical spacing of distinct sample times."""
+    gaps = np.diff(np.unique(times))
+    return float(np.median(gaps)) if len(gaps) else default
+
+
+def _sorted(fp: Fingerprint) -> tuple[np.ndarray, list[str]]:
+    times = np.asarray(fp.times, dtype=float)
+    order = np.argsort(times, kind="stable")
+    return times[order], [fp.hashes[i] for i in order]
+
+
+class VisualTrack:
+    """Frame hashes compared by Hamming distance."""
+
+    MATCH_BITS = 48  # of 256; unrelated hashes differ in about 128
+    MISS = -0.7
+    RIVAL = 2.0  # cost of matching worse than the frame's best match anywhere in the reference
+    ENTRY_COST = 2.0  # accumulated similarity a segment must earn before it exists
+    MERGE_GAP = 0.75
+    MAX_GAP = 2.0  # longest stretch without a matching frame that one segment may span
+    EDGE_REACH = 0.0
+    PAIRS_PER_FRAME = 40
+    MIN_INFORMATIVE = 4
+
+    def __init__(self, query: Fingerprint, reference: Fingerprint):
+        self.mirrored = query.mirrored != reference.mirrored
+        self.times, q_hashes = _sorted(query)
+        self.ref_times, r_hashes = _sorted(reference)
+        self.dt = _step(self.times, 0.25)
+        self.ref_dt = _step(self.ref_times, 0.25)
+        self.tolerance = 0.6 * self.ref_dt + 0.02
+        self.distance = self._distances(q_hashes, r_hashes)
+        self.closest = self.distance.min(axis=1).astype(float)
+        self.pair_q, self.pair_r, self.pair_w = self._pairs()
+
+    @staticmethod
+    def _distances(q_hashes: list[str], r_hashes: list[str]) -> np.ndarray:
+        def words(hashes):
+            packed = b"".join(bytes.fromhex(h) for h in hashes)
+            return np.frombuffer(packed, dtype=np.uint64).reshape(len(hashes), 4)
+
+        q, r = words(q_hashes), words(r_hashes)
+        out = np.empty((len(q), len(r)), dtype=np.uint8)
+        for i, row in enumerate(q):
+            out[i] = np.minimum(np.bitwise_count(r ^ row).sum(axis=1), 255)
+        return out
+
+    def _pairs(self):
+        qs, rs, ws = [], [], []
+        for i, row in enumerate(self.distance):
+            near = np.flatnonzero(row < self.MATCH_BITS)
+            if not len(near):
+                continue
+            rarity = 1 / np.sqrt(len(near))  # a frame that looks like many others says little about where
+            if len(near) > self.PAIRS_PER_FRAME:
+                near = near[np.argsort(row[near], kind="stable")[: self.PAIRS_PER_FRAME]]
+            qs.append(np.full(len(near), self.times[i]))
+            rs.append(self.ref_times[near])
+            ws.append(np.maximum(self._gain(row[near].astype(float), self.closest[i]), 0) * rarity)
+        if not qs:
+            return np.empty(0), np.empty(0), np.empty(0)
+        return np.concatenate(qs), np.concatenate(rs), np.concatenate(ws)
+
+    def _nearest(self, predicted: np.ndarray) -> np.ndarray:
+        right = np.clip(np.searchsorted(self.ref_times, predicted), 0, len(self.ref_times) - 1)
+        left = np.maximum(right - 1, 0)
+        closer_left = predicted - self.ref_times[left] <= self.ref_times[right] - predicted
+        return np.where(closer_left, left, right)
+
+    def _along(self, line: Line, rows: np.ndarray, shift: float = 0.0) -> np.ndarray:
+        """Hamming distance of each query frame to the reference frame the line predicts."""
+        predicted = line.at(self.times[rows]) + shift
+        nearest = self._nearest(predicted)
+        distance = self.distance[rows, nearest].astype(float)
+        distance[np.abs(self.ref_times[nearest] - predicted) > self.tolerance] = np.inf
+        return distance
+
+    def emissions(self, line: Line) -> np.ndarray:
+        distance = self._along(line, np.arange(len(self.times)))
+        return np.maximum(self._gain(distance, self.closest), self.MISS)
+
+    def _gain(self, distance, closest):
+        """In a nearly still shot every offset passes the threshold; only the gap to the best one tells."""
+        return 1 - (distance + self.RIVAL * (distance - closest)) / self.MATCH_BITS
+
+    def polish(self, line: Line, rows: np.ndarray) -> Line:
+        """Sub-sample offset: distance grows either side of the true offset, so find the tip of the V."""
+        if line.speed != 1.0 or not len(rows):
+            return line
+        nearest = self._nearest(line.at(self.times[rows]))
+        offset = float(np.mean(self.ref_times[nearest] - self.times[rows]))
+        base = Line(line.track, 1.0, offset)
+        before, here, after = (
+            float(np.minimum(self._along(base, rows, k * self.ref_dt), self.MATCH_BITS).mean())
+            for k in (-1, 0, 1)
+        )
+        rise = max(before, after) - here
+        shift = (before - after) / (2 * rise) if rise > 2 else 0.0
+        return Line(line.track, 1.0, offset + float(np.clip(shift, -0.5, 0.5)) * self.ref_dt)
+
+    def measure(self, line: Line, rows: np.ndarray) -> Measurement:
+        """A frame is informative when it fits this offset clearly better than offsets close by.
+
+        In a static run every offset fits equally well, so nothing is informative.
+        """
+        distance = self._along(line, rows)
+        hit = distance < self.MATCH_BITS
+        hits = int(hit.sum())
+        if not hits:
+            return Measurement(0.0, False, {})
+        nearby = []
+        inner = max(0.75, 1.5 * self.ref_dt)
+        for row, d in zip(rows[hit], distance[hit], strict=True):
+            away = np.abs(self.ref_times - line.at(self.times[row]))
+            around = self.distance[row, (away >= inner) & (away <= NEIGHBOURHOOD)]
+            # With nothing to compare against, the frame cannot show that this offset is special.
+            nearby.append(float(np.median(around)) if len(around) else d)
+        nearby = np.asarray(nearby)
+        margin = np.maximum(4, 0.4 * distance[hit])
+        informative = int((nearby - distance[hit] >= margin).sum())
+        mean = float(distance[hit].mean())
+        distinct = min(1.0, informative / 6, informative / hits / 0.5)
+        score = hits / len(rows) * (1 - mean / 128) * distinct
+        return Measurement(
+            score,
+            informative >= self.MIN_INFORMATIVE,
+            {
+                "compared_samples": len(rows),
+                "matched_samples": hits,
+                "informative_samples": informative,
+                "mean_hamming_bits": round(mean, 2),
+                "mean_hamming_bits_nearby": round(float(nearby.mean()), 2),
+                "match_threshold_bits": self.MATCH_BITS,
+            },
+        )
+
+
+class AudioTrack:
+    """Landmark hashes compared for equality."""
+
+    mirrored = False
+    MISS = -0.1  # many landmarks do not survive re-encoding or mixing, so a miss says little
+    COMMON = 0.2  # a hit on a hash that recurs nearby
+    ENTRY_COST = 3.0
+    MERGE_GAP = 1.5
+    MAX_GAP = 5.0  # speech pauses leave no landmarks
+    EDGE_REACH = 1.0  # a lone unambiguous landmark this close to a segment still belongs to it
+    MIN_INFORMATIVE = 5
+    MAX_PAIRS_PER_HASH = 10_000  # beyond this a hash is a hum, not a landmark
+
+    def __init__(self, query: Fingerprint, reference: Fingerprint):
+        self.times, q_hashes = _sorted(query)
+        self.ref_times, r_hashes = _sorted(reference)
+        self.dt = min(_step(self.times, 0.25), 0.5)
+        self.ref_dt = min(_step(self.ref_times, 0.25), 0.5)
+        self.tolerance = 0.1
+        where_q: dict[str, list[int]] = {}
+        where_r: dict[str, list[int]] = {}
+        for where, hashes in ((where_q, q_hashes), (where_r, r_hashes)):
+            for i, h in enumerate(hashes):
+                where.setdefault(h, []).append(i)
+        rows, refs, weights = [np.empty(0, dtype=int)], [np.empty(0)], [np.empty(0)]
+        self.ignored = np.zeros(len(self.times), dtype=bool)
+        for h, q_rows in where_q.items():
+            r_rows = where_r.get(h, [])
+            n = len(q_rows) * len(r_rows)
+            if n > self.MAX_PAIRS_PER_HASH:
+                self.ignored[q_rows] = True
+            elif n:
+                rows.append(np.repeat(q_rows, len(r_rows)))
+                refs.append(np.tile(self.ref_times[r_rows], len(q_rows)))
+                weights.append(np.full(n, 1 / np.sqrt(n)))
+        pair_row = np.concatenate(rows)
+        order = np.argsort(pair_row, kind="stable")
+        self.pair_row = pair_row[order]
+        self.pair_q = self.times[self.pair_row]
+        self.pair_r = np.concatenate(refs)[order]
+        self.pair_w = np.concatenate(weights)[order]
+
+    def _hits(self, line: Line) -> tuple[np.ndarray, np.ndarray]:
+        """Which landmarks the line explains, and which of those recur close by in the reference."""
+        away = np.abs(self.pair_r - line.at(self.pair_q))
+        hit = np.zeros(len(self.times), dtype=bool)
+        recurs = np.zeros(len(self.times), dtype=bool)
+        hit[self.pair_row[away <= self.tolerance]] = True
+        recurs[self.pair_row[(away > self.tolerance) & (away <= NEIGHBOURHOOD)]] = True
+        return hit, recurs
+
+    def emissions(self, line: Line) -> np.ndarray:
+        hit, recurs = self._hits(line)
+        out = np.where(hit, np.where(recurs, self.COMMON, 1.0), self.MISS)
+        out[self.ignored] = 0.0
+        return out
+
+    def polish(self, line: Line, rows: np.ndarray) -> Line:
+        return line
+
+    def measure(self, line: Line, rows: np.ndarray) -> Measurement:
+        """A landmark is informative when its hash does not recur near the matched position."""
+        hit, recurs = (flags[rows] for flags in self._hits(line))
+        hits, informative = int(hit.sum()), int((hit & ~recurs).sum())
+        if not hits:
+            return Measurement(0.0, False, {})
+        pairs = int(np.isin(self.pair_row, rows).sum())
+        span = max(float(self.ref_times[-1] - self.ref_times[0]), 2 * self.tolerance)
+        chance = pairs * 2 * self.tolerance / span
+        score = (1 - np.exp(-informative / 5)) * (0.7 + 0.3 * hits / len(rows))
+        score *= min(1.0, informative / hits / 0.3)
+        enough = informative >= max(self.MIN_INFORMATIVE, chance + 4 * np.sqrt(chance))
+        return Measurement(
+            float(score),
+            bool(enough),
+            {
+                "compared_samples": len(rows),
+                "matched_samples": hits,
+                "informative_samples": informative,
+                "matches_expected_by_chance": round(chance, 3),
+            },
+        )
+
+
+Track = VisualTrack | AudioTrack
