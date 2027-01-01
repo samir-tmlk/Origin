@@ -1,12 +1,14 @@
 import hashlib
+import os
 import threading
 from datetime import UTC, datetime
 
 import opentimelineio as otio
 import pytest
+from fastapi import HTTPException
 from fastapi.testclient import TestClient
 
-from origin.api import _fixture, create_app
+from origin.api import _fixture, _media, create_app
 from origin.api._guards import check_public_url
 from origin.api._otio import to_otio
 from origin.contracts import (
@@ -19,6 +21,7 @@ from origin.contracts import (
     Modality,
     Source,
     Status,
+    Tier,
 )
 from origin.ledger import Ledger, fold_report
 
@@ -244,5 +247,96 @@ def test_sound_matched_over_part_of_a_block_is_exported_only_there():
 
     sound = timeline.audio_tracks()[0]
     assert [item.duration().to_seconds() for item in sound] == [7, 2, 5, 6]
-    assert [isinstance(item, otio.schema.Clip) for item in sound] == [True, False, True, False]
+    assert [isinstance(item, otio.schema.Clip) for item in sound] == [False, False, True, False]
+    # The first block cites a picture match only, which does not show whose sound it is.
+    assert sound[0].name == "sound not measured"
     assert not sound[2].effects  # five seconds of source in five seconds: no speed change
+
+
+def media_app(tmp_path, asset_id):
+    """An app that may serve `asset_id`: the submission's upload, or the media file of a source."""
+    path = tmp_path / ("uploads" if asset_id == "sub" else "media") / asset_id
+    path.parent.mkdir()
+    path.write_bytes(b"video")
+    (tmp_path / "secret").write_bytes(b"secret")
+    ledger = Ledger(tmp_path / "ledger.sqlite")
+    seed(ledger)
+    source = Source(id="s", connector="corpus", asset_id="a", first_observed_at=NOW)
+    ledger.append("inv", "source", source.model_dump(mode="json"))
+    policies = {
+        name: ConnectorPolicy(connector=name, may_fetch_media=True, may_persist=True)
+        for name in ("submission", "corpus")
+    }
+    return path, create_app(data_dir=tmp_path, ledger=ledger, policies=policies, fixture_mode=False)
+
+
+@pytest.mark.parametrize("asset_id", ["sub", "a"])
+def test_a_file_swapped_for_a_symlink_before_it_is_opened_is_refused(tmp_path, monkeypatch, asset_id):
+    path, app = media_app(tmp_path, asset_id)
+    real_open = os.open
+
+    def swapping_open(name, *args, **kwargs):
+        if name == asset_id and not path.is_symlink():
+            path.unlink()
+            path.symlink_to(tmp_path / "secret")
+        return real_open(name, *args, **kwargs)
+
+    monkeypatch.setattr(os, "open", swapping_open)
+    with TestClient(app) as client:
+        response = client.get(f"/investigations/inv/media/{asset_id}")
+    assert path.is_symlink()
+    assert response.status_code == 404
+
+
+def test_a_folder_swapped_for_a_symlink_is_not_followed(tmp_path):
+    (tmp_path / "root").mkdir()
+    (tmp_path / "outside").mkdir()
+    (tmp_path / "outside" / "f").write_bytes(b"secret")
+    (tmp_path / "root" / "sub").symlink_to(tmp_path / "outside")
+    assert _media._open(tmp_path / "root", "sub", "f") is None
+
+
+@pytest.mark.parametrize("asset_id", ["sub", "a"])
+def test_a_file_swapped_after_its_checks_does_not_change_what_is_served(tmp_path, monkeypatch, asset_id):
+    path, app = media_app(tmp_path, asset_id)
+    serve = _media.serve
+
+    def swap_then_serve(*args):
+        path.unlink()
+        path.symlink_to(tmp_path / "secret")
+        return serve(*args)
+
+    monkeypatch.setattr(_media, "serve", swap_then_serve)
+    with TestClient(app) as client:
+        response = client.get(f"/investigations/inv/media/{asset_id}")
+    assert (response.status_code, response.content) == (200, b"video")
+
+
+def test_bytes_written_over_a_checked_file_are_not_served(tmp_path):
+    path = tmp_path / "f"
+    path.write_bytes(b"video")
+    file = _media._open(tmp_path, "f")
+    path.write_bytes(b"something else")
+    with pytest.raises(OSError, match="changed"):
+        list(_media._chunks(file, 0, 5))
+
+
+def test_a_refused_range_closes_the_file(tmp_path):
+    (tmp_path / "f").write_bytes(b"video")
+    file = _media._open(tmp_path, "f")
+    with pytest.raises(HTTPException):
+        _media.serve(file, "bytes=9-")
+    assert file.handle.closed
+
+
+def test_a_finding_on_a_hypothesis_is_reported_as_an_error_not_as_an_answer(tmp_path):
+    ledger = Ledger(tmp_path / "ledger.sqlite")
+    seed(ledger)
+    guess = _fixture.load().evidence[0].model_copy(update={"tier": Tier.INFERRED})
+    finding = Finding(id="f", statement="Guess.", status=Status.SUPPORTED, evidence_ids=[guess.id])
+    ledger.append("inv", "evidence", guess.model_dump(mode="json"))
+    ledger.append("inv", "finding", finding.model_dump(mode="json"))
+    with TestClient(create_app(data_dir=tmp_path, ledger=ledger, fixture_mode=False)) as client:
+        response = client.post("/investigations/inv/questions", json={"question": "?"})
+    assert response.status_code == 500
+    assert "inferred evidence alone" in response.json()["detail"]

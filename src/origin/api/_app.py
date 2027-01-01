@@ -138,7 +138,11 @@ def create_app(
         return list(ledger.read(investigation_id, seq))
 
     def report_of(request: Request, investigation_id: str) -> Report:
-        return fold_report(events_of(request, investigation_id))
+        events = events_of(request, investigation_id)
+        try:
+            return fold_report(events)
+        except ValueError as error:
+            raise HTTPException(500, f"the recorded events do not make a valid report: {error}") from error
 
     @app.post("/investigations", status_code=202)
     async def submit(request: Request, background: BackgroundTasks) -> Investigation:
@@ -203,8 +207,8 @@ def create_app(
     @app.get("/investigations/{investigation_id}/media/{asset_id}")
     def media(request: Request, investigation_id: str, asset_id: str) -> Response:
         found = report_of(request, investigation_id)
-        path = _media.locate(found, asset_id, policies, data_dir, media_dir)
-        return _media.serve(path, request.headers.get("range"))
+        file = _media.locate(found, asset_id, policies, data_dir, media_dir)
+        return _media.serve(file,request.headers.get("range"))
 
     @app.get("/investigations/{investigation_id}/export.otio")
     def export(request: Request, investigation_id: str) -> Response:

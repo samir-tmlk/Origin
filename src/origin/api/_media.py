@@ -1,12 +1,16 @@
-"""Which file an asset id may open, and serving it by byte range."""
+"""Which file an asset id may open, and serving it by byte range.
+
+A file is opened once. Every check and every byte served uses that one handle, so what was validated
+is what is sent, whatever happens to its name meanwhile.
+"""
 
 import hashlib
 import os
 import re
 import stat
 from collections.abc import Iterator, Mapping
-from functools import lru_cache
 from pathlib import Path
+from typing import BinaryIO, NamedTuple
 
 from fastapi import HTTPException
 from fastapi.responses import StreamingResponse
@@ -17,53 +21,90 @@ SUBMISSION_CONNECTOR = "submission"  # the policy name that governs serving a us
 _ASSET_ID = re.compile(r"[A-Za-z0-9_][A-Za-z0-9._-]{0,127}")
 _RANGE = re.compile(r"bytes=(\d{0,18})-(\d{0,18})", re.ASCII)
 _CHUNK = 64 * 1024
+_FOLDER = os.O_RDONLY | os.O_DIRECTORY
+_FILE = os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK  # without O_NONBLOCK, a named pipe would hang
 
 
-def _inside(path: Path, roots: list[Path]) -> Path | None:
-    """The resolved file, if it exists and is still under one of `roots` after following symlinks."""
+class OpenFile(NamedTuple):
+    handle: BinaryIO
+    size: int
+    modified: int
+
+    def unchanged(self) -> bool:
+        info = os.fstat(self.handle.fileno())
+        return (info.st_size, info.st_mtime_ns) == (self.size, self.modified)
+
+
+def _open(root: Path, *names: str) -> OpenFile | None:
+    """The regular file at root/names, reached one step at a time without following any symlink."""
+    folder = None
     try:
-        resolved = path.resolve(strict=True)
-    except (OSError, RuntimeError, ValueError):
+        folder = os.open(root, _FOLDER)
+        for name in names[:-1]:
+            inner = os.open(name, _FOLDER | os.O_NOFOLLOW, dir_fd=folder)
+            os.close(folder)
+            folder = inner
+        descriptor = os.open(names[-1], _FILE, dir_fd=folder)
+    except (OSError, ValueError):
         return None
-    if resolved.is_file() and any(resolved.is_relative_to(root.resolve()) for root in roots):
-        return resolved
+    finally:
+        if folder is not None:
+            os.close(folder)
+    info = os.fstat(descriptor)
+    if not stat.S_ISREG(info.st_mode):
+        os.close(descriptor)
+        return None
+    return OpenFile(open(descriptor, "rb"), info.st_size, info.st_mtime_ns)
+
+
+def _own_file(media_dir: Path, asset_id: str) -> OpenFile | None:
+    """The regular file stored under exactly this name. A symlink, a hard link or a differently cased
+    name can open another asset's bytes, which the checks on this asset id say nothing about."""
+    file = _open(media_dir, asset_id)
+    if file is None:
+        return None
+    if os.fstat(file.handle.fileno()).st_nlink == 1 and asset_id in os.listdir(media_dir):
+        return file
+    file.handle.close()
     return None
 
 
-def _own_file(media_dir: Path, asset_id: str) -> Path | None:
-    """The regular file stored under exactly this name. A symlink, a hard link or a differently cased
-    name can open another asset's bytes, which the checks on this asset id say nothing about."""
-    try:
-        if asset_id not in os.listdir(media_dir):
-            return None
-        path = media_dir.resolve() / asset_id
-        info = path.lstat()
-    except OSError:
-        return None
-    return path if stat.S_ISREG(info.st_mode) and info.st_nlink == 1 else None
+_digests: dict[tuple[int, ...], str] = {}  # so that seeking does not re-read the whole file
 
 
-@lru_cache(maxsize=256)
-def _sha256(path: Path, _version: tuple[int, ...]) -> str:
-    """Cached, so that seeking does not re-read the whole file; `_version` changes when the file does."""
-    with path.open("rb") as handle:
-        return hashlib.file_digest(handle, "sha256").hexdigest()
+def _sha256(file: OpenFile) -> str | None:
+    """None if the file was written to meanwhile."""
+    info = os.fstat(file.handle.fileno())
+    version = (info.st_dev, info.st_ino, info.st_size, info.st_mtime_ns, info.st_ctime_ns)
+    digest = _digests.get(version)
+    if digest is None:
+        digest = hashlib.file_digest(file.handle, "sha256").hexdigest()
+        if file.unchanged():
+            if len(_digests) >= 256:
+                _digests.clear()
+            _digests[version] = digest
+    return digest if file.unchanged() else None
 
 
-def _submission_file(submission: MediaAsset, data_dir: Path, media_dir: Path) -> Path | None:
+def _submission_file(submission: MediaAsset, data_dir: Path, media_dir: Path) -> OpenFile | None:
     """The submission's own file: an upload, or the media file named by its id, holding the very
     bytes that were submitted. Its recorded path alone does not show that the file is its own."""
-    uploads = data_dir / "uploads"
-    # A relative submission path is relative to the data directory.
-    path = _inside(data_dir / submission.path, [uploads, media_dir])
-    if path is None:
+    uploads, media = (data_dir / "uploads").resolve(), media_dir.resolve()
+    try:
+        # A relative submission path is relative to the data directory.
+        path = (data_dir / submission.path).resolve(strict=True)
+    except (OSError, RuntimeError, ValueError):
         return None
-    named_for_it = path.parent == media_dir.resolve() and path.name == submission.id
-    if not (named_for_it or path.is_relative_to(uploads.resolve())):
+    if path != uploads and path.is_relative_to(uploads):
+        file = _open(uploads, *path.relative_to(uploads).parts)
+    elif path.parent == media and path.name == submission.id:
+        file = _open(media, path.name)
+    else:
         return None
-    info = path.stat()
-    version = (info.st_dev, info.st_ino, info.st_size, info.st_mtime_ns, info.st_ctime_ns)
-    return path if _sha256(path, version) == submission.sha256.lower() else None
+    if file is None or _sha256(file) == submission.sha256.lower():
+        return file
+    file.handle.close()
+    return None
 
 
 def locate(
@@ -72,8 +113,8 @@ def locate(
     policies: Mapping[str, ConnectorPolicy],
     data_dir: Path,
     media_dir: Path,
-) -> Path:
-    """The file behind an asset of this investigation. 404 if unknown, 403 if policy forbids it."""
+) -> OpenFile:
+    """The open file behind an asset of this investigation. 404 if unknown, 403 if policy forbids it."""
     submission = report.investigation.submission
     connectors = {s.connector for s in report.sources if s.asset_id == asset_id}
     if asset_id == submission.id:
@@ -84,19 +125,19 @@ def locate(
         policy = policies.get(name)
         if policy is None or not (policy.may_fetch_media and policy.may_persist):
             raise HTTPException(403, f"connector policy does not allow serving media from {name!r}")
-    path = None
+    file = None
     if asset_id == submission.id:
-        path = _submission_file(submission, data_dir, media_dir)
+        file = _submission_file(submission, data_dir, media_dir)
     elif _ASSET_ID.fullmatch(asset_id):
-        path = _own_file(media_dir, asset_id)
-    if path is None:
+        file = _own_file(media_dir, asset_id)
+    if file is None:
         raise HTTPException(404, "media is not available")
-    return path
+    return file
 
 
-def _content_type(path: Path) -> str:
-    with path.open("rb") as handle:
-        head = handle.read(12)
+def _content_type(handle: BinaryIO) -> str:
+    handle.seek(0)
+    head = handle.read(12)
     if head[4:8] == b"ftyp":
         return "video/mp4"
     if head[:4] == b"\x1a\x45\xdf\xa3":
@@ -104,17 +145,18 @@ def _content_type(path: Path) -> str:
     return "application/octet-stream"
 
 
-def _chunks(path: Path, start: int, length: int) -> Iterator[bytes]:
-    with path.open("rb") as handle:
+def _chunks(file: OpenFile, start: int, length: int) -> Iterator[bytes]:
+    with file.handle as handle:
         handle.seek(start)
         while length > 0 and (chunk := handle.read(min(_CHUNK, length))):
+            if not file.unchanged():
+                raise OSError("the media file was changed while it was being served")
             length -= len(chunk)
             yield chunk
 
 
-def serve(path: Path, range_header: str | None) -> StreamingResponse:
-    """The whole file, or the single byte range asked for."""
-    size = path.stat().st_size
+def _respond(file: OpenFile, range_header: str | None) -> StreamingResponse:
+    size = file.size
     start, end, status = 0, size - 1, 200
     headers = {
         "Accept-Ranges": "bytes",
@@ -137,6 +179,14 @@ def serve(path: Path, range_header: str | None) -> StreamingResponse:
         headers["Content-Range"] = f"bytes {start}-{end}/{size}"
     length = end - start + 1
     headers["Content-Length"] = str(length)
-    return StreamingResponse(
-        _chunks(path, start, length), status, headers=headers, media_type=_content_type(path)
-    )
+    kind = _content_type(file.handle)
+    return StreamingResponse(_chunks(file, start, length), status, headers=headers, media_type=kind)
+
+
+def serve(file: OpenFile, range_header: str | None) -> StreamingResponse:
+    """The whole file, or the single byte range asked for. Takes over closing the file."""
+    try:
+        return _respond(file, range_header)
+    except BaseException:
+        file.handle.close()
+        raise
