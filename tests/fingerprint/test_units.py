@@ -32,8 +32,8 @@ def asset(path, duration):
 def tones(seconds):
     rng = np.random.default_rng(3)
     t = np.arange(1600) / 16000
-    return np.concatenate([np.sin(2 * np.pi * f * t) * np.hanning(1600)
-                           for f in rng.integers(200, 6000, seconds * 10)]).astype(np.float32)
+    notes = [np.sin(2 * np.pi * f * t) * np.hanning(1600) for f in rng.integers(200, 6000, seconds * 10)]
+    return (np.concatenate(notes) * 32767).astype(np.int16)
 
 
 def test_adding_again_replaces(tmp_path):

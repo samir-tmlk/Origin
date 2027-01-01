@@ -26,6 +26,7 @@ class Fingerprinter:
 
         Sound has no mirror image, so the audio entry is the same either way and never marked mirrored.
         """
+        decode.check_limits(asset.path, asset.duration)
         found = decode.streams(asset.path)
         if not found:
             raise ValueError(f"asset {asset.id} has neither video nor audio")
@@ -51,7 +52,10 @@ def _pdq(frame: np.ndarray, mirrored: bool) -> str | None:
 
 
 def landmarks(sound: np.ndarray) -> tuple[list[float], list[str]]:
-    """Pairs of spectral peaks. A hash is (frequency 1, frequency 2, gap); its time is the first peak's."""
+    """Pairs of spectral peaks in 16-bit samples.
+
+    A hash is (frequency 1, frequency 2, gap); its time is the first peak's.
+    """
     frame, bin_ = _peaks(sound)
     times, hashes = [], []
     for step in range(1, FAN_OUT + 1):
@@ -77,7 +81,7 @@ def _peaks(sound: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
         # Overlap the blocks by the peak neighbourhood, so a peak does not depend on where blocks fall.
         low = max(0, start - PEAK_FRAMES)
         block = windows[low : start + BLOCK + PEAK_FRAMES]
-        level = np.abs(np.fft.rfft(block * taper, axis=1)) / (taper.sum() / 2)
+        level = np.abs(np.fft.rfft(block * taper, axis=1)) / (32768 * taper.sum() / 2)
         loudest = maximum_filter(level, size=(2 * PEAK_FRAMES + 1, 2 * PEAK_BINS + 1), mode="constant")
         frame, bin_ = np.nonzero((level == loudest) & (level > PEAK_FLOOR))
         frame += low
