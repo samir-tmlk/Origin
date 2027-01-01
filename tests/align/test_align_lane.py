@@ -594,3 +594,72 @@ def test_repeat_cites_every_earlier_match_it_rests_on(modality):
     data = evidence[0].data
     assert data["repeated_seconds"] == 6
     assert [u["reference_seconds"] for u in data["earlier_uses"]] == [[10, 13], [13, 16]]
+
+
+@pytest.mark.parametrize("own_index", [0, 1])
+@pytest.mark.parametrize("backwards", [False, True])
+def test_sound_jump_across_change_of_picture(own_index, backwards):
+    refs = [(0, 5), (20, 25)]
+    if backwards:
+        refs.reverse()
+    spans = [(0, 5), (5, 10)]
+    timeline, evidence = rebuild(
+        10,
+        match("own", "a", spans[own_index], refs[own_index]),
+        match("other", "b", spans[1 - own_index], (0, 5)),
+        match("first", "a", spans[0], refs[0], Modality.AUDIO),
+        match("second", "a", spans[1], refs[1], Modality.AUDIO),
+    )
+    (jump,) = [e for e in timeline.edits if e.kind is not EditKind.AUDIO_REPLACED]
+    assert jump.kind == (EditKind.REORDERED if backwards else EditKind.REMOVED)
+    data = next(e.data for e in evidence if e.id == jump.evidence_ids[0])
+    assert data["source_left_at"] == refs[0][1]
+    assert data["source_resumes_at"] == refs[1][0]
+
+
+def test_sound_jump_cites_intervening_intact_clip():
+    timeline, evidence = rebuild(
+        15,
+        match("own", "a", (5, 10), (5, 10)),
+        match("first", "a", (0, 5), (0, 5), Modality.AUDIO),
+        match("middle", "a", (5, 10), (5, 10), Modality.AUDIO),
+        match("last", "a", (10, 15), (20, 25), Modality.AUDIO),
+    )
+    assert kinds(timeline) == [EditKind.REMOVED]
+    data = evidence[0].data
+    assert data["from_correspondences"] == ["middle", "last"]
+    assert data["source_left_at"] == 10
+    assert data["query_seconds"] == [9.95, 10.05]
+
+
+@pytest.mark.parametrize("silence", [False, True])
+def test_only_silence_can_bridge_a_long_landmark_gap(silence):
+    times = np.arange(0, 14, 0.25)
+    a = landmarks("a", times, [f"a{i}" for i in range(len(times))])
+    b = landmarks("b", times, [f"b{i}" for i in range(len(times))])
+    indices = [i for i, t in enumerate(times) if not silence or not 5 <= t < 9]
+    query = landmarks("q", times[indices], [(b if 5 <= times[i] < 9 else a).hashes[i] for i in indices])
+    found = [c for ref in (a, b) for c in Aligner().align([query], ref.asset_id, [ref])[0]]
+    timeline, _ = rebuild(14, match("picture", "a", (0, 14), (0, 14)), *found)
+    if silence:
+        assert len(found) == 1
+        assert near(found[0].query, 0, 14, 1e-6)
+        assert timeline.edits == []
+    else:
+        assert [(b.query.start, b.query.end, b.audio_source_id) for b in timeline.blocks] == [
+            (0, 5, "a"),
+            (5, 9, "b"),
+            (9, 14, "a"),
+        ]
+        assert kinds(timeline) == [EditKind.AUDIO_REPLACED]
+        assert near(timeline.edits[0].query, 5, 9, 1e-6)
+
+
+@pytest.mark.parametrize(("before", "held", "after"), [(6, 10, 0), (6, 25, 0), (0, 10, 6), (6, 5, 6)])
+def test_static_frames_do_not_borrow_support_from_motion(before, held, after):
+    signal = np.random.default_rng(42).normal(size=((before + held + after) * 4, 256))
+    signal[before * 4 : (before + held) * 4] = 0
+    found, proof = Aligner().align([frames("q", signal)], "a", [frames("r", signal)])
+    spans = [(0, before), (before + held, before + held + after)]
+    assert [(c.query.start, c.query.end) for c in found] == [(a, b) for a, b in spans if b > a]
+    assert sum(e.data["compared_samples"] for e in proof) == 4 * (before + after)

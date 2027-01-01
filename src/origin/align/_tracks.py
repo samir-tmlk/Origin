@@ -42,6 +42,15 @@ def _sorted(fp: Fingerprint) -> tuple[np.ndarray, list[str]]:
     return times[order], [fp.hashes[i] for i in order]
 
 
+def _held_frames(times: np.ndarray, hashes: list[str], dt: float) -> np.ndarray:
+    """A sustained hold cannot locate a cut, even beside distinctive footage."""
+    values = np.asarray([h.lower() for h in hashes])
+    edges = np.r_[0, np.flatnonzero(values[1:] != values[:-1]) + 1, len(values)]
+    lengths = np.diff(edges)
+    durations = times[edges[1:] - 1] - times[edges[:-1]] + dt
+    return np.repeat((lengths >= 4) & (durations >= 1.0 - 1e-6), lengths)
+
+
 class VisualTrack:
     """Frame hashes compared by Hamming distance."""
 
@@ -68,6 +77,9 @@ class VisualTrack:
         self.ref_dt = _step(self.ref_times, 0.25)
         self.tolerance = 0.6 * self.ref_dt + 0.02
         self.distance = self._distances(q_hashes, r_hashes)
+        # Exclude holds before voting so their many interchangeable offsets cannot crowd out motion.
+        self.held = _held_frames(self.times, q_hashes, self.dt)
+        self.ref_held = _held_frames(self.ref_times, r_hashes, self.ref_dt)
         self.closest = self.distance.min(axis=1).astype(float)
         self.pair_q, self.pair_r, self.pair_w = self._pairs()
 
@@ -90,7 +102,9 @@ class VisualTrack:
     def _pairs(self):
         qs, rs, ws = [], [], []
         for i, row in enumerate(self.distance):
-            near = np.flatnonzero(row < self.MATCH_BITS)
+            if self.held[i]:
+                continue
+            near = np.flatnonzero((row < self.MATCH_BITS) & ~self.ref_held)
             if not len(near):
                 continue
             rarity = 1 / np.sqrt(len(near))  # a frame that looks like many others says little about where
@@ -114,8 +128,14 @@ class VisualTrack:
         predicted = line.at(self.times[rows]) + shift
         nearest = self._nearest(predicted)
         distance = self.distance[rows, nearest].astype(float)
-        distance[np.abs(self.ref_times[nearest] - predicted) > self.tolerance] = np.inf
+        outside = np.abs(self.ref_times[nearest] - predicted) > self.tolerance
+        distance[outside | self.held[rows] | self.ref_held[nearest]] = np.inf
         return distance
+
+    def breaks(self, line: Line, matched: np.ndarray) -> np.ndarray:
+        """A hold on either side interrupts support, even when shorter than the usual gap limit."""
+        refs = self._nearest(line.at(self.times[matched]))
+        return (np.diff(np.cumsum(self.held)[matched]) > 0) | (np.diff(np.cumsum(self.ref_held)[refs]) > 0)
 
     def emissions(self, line: Line) -> np.ndarray:
         distance = self._along(line, np.arange(len(self.times)))
@@ -234,12 +254,20 @@ class AudioTrack:
                 rows.append(np.repeat(q_rows, len(r_rows)))
                 refs.append(np.tile(self.ref_times[r_rows], len(q_rows)))
                 weights.append(np.full(n, 1 / np.sqrt(n)))
+        self.observed = np.unique(self.times[~self.ignored])
         pair_row = np.concatenate(rows)
         order = np.argsort(pair_row, kind="stable")
         self.pair_row = pair_row[order]
         self.pair_q = self.times[self.pair_row]
         self.pair_r = np.concatenate(refs)[order]
         self.pair_w = np.concatenate(weights)[order]
+
+    def breaks(self, line: Line, matched: np.ndarray) -> np.ndarray:
+        """Allow pauses, but split after a second with unmatched landmarks at three distinct times."""
+        hits = self.times[matched]
+        first = np.searchsorted(self.observed, hits[:-1], side="right")
+        stop = np.searchsorted(self.observed, hits[1:])
+        return (stop - first >= 3) & (np.diff(hits) - self.dt >= 1.0 - 1e-6)
 
     def _hits(self, line: Line) -> tuple[np.ndarray, np.ndarray]:
         """Which landmarks the line explains, and which of those recur close by in the reference."""

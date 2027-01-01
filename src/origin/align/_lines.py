@@ -238,7 +238,7 @@ def _continues(tracks: list[Track], run: Run, line: Line, start: float) -> bool:
 
 
 def _settle(track: Track, line: Line, start: float, end: float) -> list[Run]:
-    """Final fit over the whole run, then first and last matching sample; split at long silences."""
+    """Final fit over the whole run, then first and last matching sample; split at unsupported intervals."""
     rows = np.flatnonzero((track.times >= start) & (track.times <= end))
     middle = (start + end) / 2
     part = _window(track, middle, (end - start) / 2 + 1e-6)
@@ -260,10 +260,13 @@ def _settle(track: Track, line: Line, start: float, end: float) -> list[Run]:
     if gain(polished) >= 0.98 * gain(best):
         best = polished
 
-    hits = track.times[rows[track.emissions(best)[rows] > 0]]
+    matched = rows[track.emissions(best)[rows] > 0]
+    hits = track.times[matched]
     if not len(hits):
         return []
-    groups = np.split(hits, np.flatnonzero(np.diff(hits) > max(track.MAX_GAP, 4 * track.dt)) + 1)
+    split = np.diff(hits) > max(track.MAX_GAP, 4 * track.dt)
+    split |= track.breaks(best, matched)
+    groups = np.split(hits, np.flatnonzero(split) + 1)
     return [(best, float(g[0]), float(g[-1])) for g in groups]
 
 

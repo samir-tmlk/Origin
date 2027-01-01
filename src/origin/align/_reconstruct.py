@@ -299,6 +299,7 @@ class _Reconstruction:
                 if b - a >= MIN_SWAP:
                     self._speed(replace(sound, start=a, end=b), "sound")
         self._picture_order()
+        self.picture_edits = self.edits.copy()
         self._sound_order()
         for swap in self.swaps:
             self._swap(*swap)
@@ -342,14 +343,14 @@ class _Reconstruction:
                 self._jump(source, used[:i], used[i - 1], used[i], "picture")
 
     def _sound_order(self) -> None:
-        """The same for sound that stands alone: over unknown picture, or over picture from elsewhere.
-
-        Sound that merely accompanies its own picture is left to the picture, which has reported it already.
-        """
+        """Compare consecutive sound uses, even when only one accompanies its picture."""
         for source, used in _by_source(self.sound).items():
             accompanying: list[Piece] = []
             alone: list[Piece] = []
-            for sound in used:
+            for i, sound in enumerate(used):
+                if i:
+                    self._jump(source, used[:i], used[i - 1], sound, "sound")
+                # Only repeats need subdivision where the picture changes within one sound use.
                 own = self._alone(sound)
                 for start, end in _subtract(sound.span, own):
                     piece = replace(sound, start=start, end=end)
@@ -361,8 +362,6 @@ class _Reconstruction:
                     piece = replace(sound, start=start, end=end)
                     earlier = [p for p in (*accompanying, *alone) if p.start < start]
                     self._repeats(source, earlier, piece, "sound")
-                    if alone:
-                        self._jump(source, earlier, alone[-1], piece, "sound")
                     alone.append(piece)
 
     def _alone(self, sound: Piece) -> list[Span]:
@@ -415,7 +414,7 @@ class _Reconstruction:
         """Picture edits of this source at the cut which the sound is about to report."""
         return [
             e
-            for e in self.edits
+            for e in self.picture_edits
             if e.kind is kind
             and e.source_id == source
             and e.query.start < cut[1] + SAME_CUT
@@ -429,7 +428,7 @@ class _Reconstruction:
         if resumed < previous.ref_span[0] - MIN_JUMP:
             if what == "sound" and self._told(EditKind.REORDERED, source, cut):
                 return
-            new =_subtract(piece.ref_span, _union(p.ref_span for p in earlier))
+            new = _subtract(piece.ref_span, _union(p.ref_span for p in earlier))
             if sum(b - a for a, b in new) >= MIN_JUMP:  # otherwise it is only a repeat
                 self._edit(
                     EditKind.REORDERED,
