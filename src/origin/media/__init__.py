@@ -72,9 +72,10 @@ class Media:
             width, height = height, width
 
         container = info.get("format", {})
-        declared = _number(container.get("duration"))
+        start = _number(container.get("start_time")) or 0.0
+        declared = _declared_duration(container, streams, start)
         self._check_duration(declared)
-        measured = self._packet_span(path, _number(container.get("start_time")) or 0.0)
+        measured = self._packet_span(path, start)
         self._check_duration(measured)
         fps = _rate(video.get("avg_frame_rate")) or _rate(video.get("r_frame_rate"))
         tolerance = max(0.5, 2 / fps) if fps else 0.5
@@ -145,11 +146,12 @@ class Media:
             raise MediaError("asset has no frame size; ingest it first")
         scale = min(1.0, max_side / max(asset.width, asset.height)) if max_side else 1.0
         width, height = (max(1, round(side * scale)) for side in (asset.width, asset.height))
-        delay = self._video_delay(Path(asset.path))
+        start, delay = self._clock(Path(asset.path))
         args = [
-            "ffmpeg", "-nostdin", "-v", "error", *input_args(Path(asset.path)), "-map", "0:V:0",
+            # -copyts and setpts: see _clock.
+            "ffmpeg", "-nostdin", "-v", "error", "-copyts", *input_args(Path(asset.path)), "-map", "0:V:0",
             # round=up makes output slot i hold the last source frame at or before i/fps.
-            "-vf", f"fps=fps={fps!r}:start_time=0:round=up,scale={width}:{height}",
+            "-vf", f"setpts=PTS-({start:.6f})/TB,fps=fps={fps!r}:start_time=0:round=up,scale={width}:{height}",
             "-t", str(self.max_duration), "-pix_fmt", "bgr24", "-f", "rawvideo", "pipe:1",
         ]  # fmt: skip
         count = 0
@@ -166,10 +168,11 @@ class Media:
         """The first audio stream as mono float32 samples at AUDIO_RATE; sample i is at i/AUDIO_RATE."""
         if not asset.has_audio:
             raise MediaError("asset has no audio stream")
+        start, _ = self._clock(Path(asset.path))
         args = [
-            "ffmpeg", "-nostdin", "-v", "error", *input_args(Path(asset.path)), "-map", "0:a:0",
+            "ffmpeg", "-nostdin", "-v", "error", "-copyts", *input_args(Path(asset.path)), "-map", "0:a:0",
             # Pad a late start and fill gaps with silence so sample positions stay true to the file.
-            "-af", f"aresample={AUDIO_RATE}:async=1:first_pts=0",
+            "-af", f"asetpts=PTS-({start:.6f})/TB,aresample={AUDIO_RATE}:async=1:first_pts=0",
             "-ac", "1", "-t", str(self.max_duration), "-f", "f32le", "pipe:1",
         ]  # fmt: skip
         samples = np.frombuffer(run(args, self.timeout), np.dtype("<f4"))
@@ -188,15 +191,20 @@ class Media:
     def _probe(self, path: Path, *show: str) -> dict:
         return json.loads(run(self._probe_args(path, *show, "-of", "json"), self.timeout))
 
-    def _video_delay(self, path: Path) -> float:
-        """Seconds from the start of the file to the first picture."""
+    def _clock(self, path: Path) -> tuple[float, float]:
+        """The file's first timestamp, and the seconds from there to the first picture.
+
+        Decoding keeps the file's raw timestamps (-copyts) and subtracts the first one itself. Left to
+        do that, FFmpeg starts MPEG-TS, MPEG and Ogg at the first packet of only the streams being
+        read, which drops the delay of a late stream.
+        """
         info = self._probe(
             path, "-select_streams", "V:0", "-show_entries", "stream=start_time:format=start_time"
         )
         streams = info.get("streams") or [{}]
         video = _number(streams[0].get("start_time"))
-        file = _number(info.get("format", {}).get("start_time"))
-        return 0.0 if video is None or file is None else max(0.0, video - file)
+        start = _number(info.get("format", {}).get("start_time")) or 0.0
+        return start, 0.0 if video is None else max(0.0, video - start)
 
     def _packet_span(self, path: Path, start: float) -> float:
         """Seconds of media actually present, from packet timestamps (nothing is decoded).
@@ -205,13 +213,15 @@ class Media:
         one at a time: the size and duration limits do not usefully bound how many there are.
         """
         args = self._probe_args(
-            path, "-show_entries", "packet=pts_time,duration_time,flags", "-of", "compact=p=0"
+            path, "-show_entries", "packet=pts_time,dts_time,duration_time,flags", "-of", "compact=p=0"
         )
         span = None
         with closing(lines(args, self.timeout)) as rows:
             for row in rows:
                 packet = dict(field.partition("=")[::2] for field in row.split("|"))
                 pts = _number(packet.get("pts_time"))
+                if pts is None:  # AVI stores no presentation times for video with B-frames
+                    pts = _number(packet.get("dts_time"))
                 # "D" marks packets an edit list discards; they are not part of playback.
                 if pts is None or "D" in packet.get("flags", ""):
                     continue
@@ -233,6 +243,21 @@ def _number(value: object) -> float | None:
     except (TypeError, ValueError):
         return None
     return number if math.isfinite(number) else None
+
+
+def _declared_duration(container: dict, streams: list[dict], start: float) -> float | None:
+    """The header's duration, counted from the start of the file like every other time here.
+
+    Matroska and ASF headers give the timestamp at which the file ends, not how long it lasts.
+    """
+    declared = _number(container.get("duration"))
+    name = container.get("format_name", "")
+    if name == "asf":  # format.duration also adds the gap between stream starts; streams do not
+        ends = [_number(stream.get("duration")) for stream in streams]
+        declared = max((end for end in ends if end is not None), default=declared)
+    if declared is None or not (name == "asf" or name.startswith("matroska")):
+        return declared
+    return declared - start
 
 
 def _rate(value: str | None) -> float | None:

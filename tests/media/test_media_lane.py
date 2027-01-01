@@ -206,3 +206,87 @@ def test_strict_decoding_accepts_intact_files(tmp_path, name, codecs):
     assert times[:4] == pytest.approx([0, 0.5, 1.0, 1.5], abs=0.05)
     assert len(media.audio(asset)) / AUDIO_RATE == pytest.approx(2, abs=0.1)
     assert len(media.shots(asset)) == 1
+
+
+H264 = ["-c:v", "libx264", "-c:a", "aac"]
+WMV = ["-c:v", "wmv2", "-c:a", "wmav2"]
+
+
+def black_then_white(path: Path, codecs: list[str], video_at=0, audio_at=0, output=()) -> Path:
+    """4 s of picture (black, white after 2 s) and a 3 s tone, each starting when asked."""
+    graph = "color=black:s=160x120:r=25:d=2[a];color=white:s=160x120:r=25:d=2[b];[a][b]concat"
+    return ffmpeg(
+        path,
+        "-itsoffset", str(video_at), *lavfi(graph),
+        "-itsoffset", str(audio_at), *lavfi("sine=duration=3:sample_rate=48000"),
+        *codecs, *output,
+    )  # fmt: skip
+
+
+def onset(samples: np.ndarray) -> float:
+    return np.argmax(np.abs(samples) > 0.02) / AUDIO_RATE
+
+
+def test_late_picture_in_a_transport_stream_keeps_its_delay(tmp_path):
+    media = Media()
+    asset = media.ingest(black_then_white(tmp_path / "late.ts", H264, video_at=1))
+    frames = list(media.frames(asset, fps=10, max_side=32))
+    assert frames[0][0] == pytest.approx(1, abs=0.1)
+    assert next(time for time, frame in frames if frame.mean() > 128) == pytest.approx(3, abs=0.2)
+    assert [shot.interval.start for shot in media.shots(asset)] == pytest.approx([0, 3], abs=0.2)
+
+
+@pytest.mark.parametrize(
+    ("name", "codecs"),
+    [
+        ("late.ts", H264),
+        ("late.mpg", ["-c:v", "mpeg2video", "-c:a", "mp2"]),
+        ("late.ogv", ["-c:v", "libtheora", "-c:a", "libvorbis"]),
+    ],
+)
+def test_late_audio_keeps_its_delay(tmp_path, name, codecs):
+    media = Media()
+    asset = media.ingest(black_then_white(tmp_path / name, codecs, audio_at=1))
+    assert onset(media.audio(asset)) == pytest.approx(1, abs=0.1)
+
+
+@pytest.mark.parametrize(
+    ("name", "codecs"),
+    [("offset.mkv", H264), ("offset.webm", ["-c:v", "libvpx-vp9", "-c:a", "libopus"]), ("offset.wmv", WMV)],
+)
+@pytest.mark.parametrize("offset", [0.3, 5])
+def test_timestamp_offset_is_not_counted_as_duration(tmp_path, name, codecs, offset):
+    clip = black_then_white(tmp_path / name, codecs, output=["-output_ts_offset", str(offset)])
+    media = Media(max_duration=4.5)
+    asset = media.ingest(clip)
+    assert asset.duration == pytest.approx(4, abs=0.1)
+    assert [shot.interval.start for shot in media.shots(asset)] == pytest.approx([0, 2], abs=0.2)
+
+
+def test_late_audio_in_asf_does_not_look_truncated(tmp_path):
+    clip = black_then_white(tmp_path / "late.wmv", WMV, audio_at=1)
+    assert Media().ingest(clip).duration == pytest.approx(4, abs=0.1)
+
+
+def test_truncated_file_with_a_timestamp_offset_is_still_refused(tmp_path):
+    clip = black_then_white(tmp_path / "cut.mkv", H264, output=["-output_ts_offset", "5"])
+    data = clip.read_bytes()
+    clip.write_bytes(data[: len(data) // 2])
+    with pytest.raises(MediaError):
+        Media().ingest(clip)
+
+
+@pytest.mark.parametrize(
+    "audio", [[], [*lavfi("sine=duration=1"), "-c:a", "libmp3lame"]], ids=["silent", "short-audio"]
+)
+def test_avi_packets_without_presentation_times_are_measured(tmp_path, audio):
+    clip = ffmpeg(tmp_path / "b.avi", *lavfi("testsrc2=s=160x120:r=25:d=5"), *audio, "-c:v", "libx264")
+    assert Media().ingest(clip).duration == pytest.approx(5, abs=0.1)
+
+    # Understate the header's frame counts: the packets must still enforce the limit.
+    data = bytearray(clip.read_bytes())
+    for at in (data.index(b"avih") + 24, data.index(b"strh") + 40):  # the first stream is the video
+        data[at : at + 4] = struct.pack("<I", 25)
+    clip.write_bytes(data)
+    with pytest.raises(MediaError, match="limit"):
+        Media(max_duration=2.5).ingest(clip)
