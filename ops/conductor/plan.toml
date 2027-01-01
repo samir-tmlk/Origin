@@ -1,0 +1,118 @@
+# Single source of truth for task order, model size and owned paths.
+[[task]]
+id = "T01"
+brief = "ops/tasks/T01-media.md"
+builder = "builder_small"
+needs = []
+paths = ["src/origin/media/", "tests/media/"]
+
+[[task]]
+id = "T02"
+brief = "ops/tasks/T02-fingerprint.md"
+builder = "builder_core"
+core = true
+needs = []
+paths = ["src/origin/fingerprint/", "tests/fingerprint/"]
+
+[[task]]
+id = "T03"
+brief = "ops/tasks/T03-align.md"
+builder = "builder_core"
+core = true
+needs = []
+paths = ["src/origin/align/", "tests/align/"]
+
+[[task]]
+id = "T04"
+brief = "ops/tasks/T04-eval-corpus.md"
+builder = "builder_core"
+core = true
+needs = []
+paths = ["eval/", "corpus/", "tests/eval/"]
+after_merge = ["python corpus/fetch.py"]
+network = ["commons.wikimedia.org", "upload.wikimedia.org", "archive.org", "*.archive.org"]
+
+[[task]]
+id = "T05"
+brief = "ops/tasks/T05-milestone-1.md"
+builder = "builder_core"
+core = true
+needs = ["T01", "T02", "T03", "T04"]
+paths = ["src/origin/orchestrator/", "tests/orchestrator/", "eval/results.md"]
+
+[[task]]
+id = "T06"
+brief = "ops/tasks/T06-ledger-api.md"
+builder = "builder_small"
+needs = []
+paths = ["src/origin/ledger/", "src/origin/api/", "tests/ledger/", "tests/api/"]
+
+[[task]]
+id = "T07"
+brief = "ops/tasks/T07-perception.md"
+builder = "builder_gemini"
+needs = []
+paths = ["src/origin/perception/", "tests/perception/"]
+env = ["GEMINI_API_KEY"]
+gate_network = true
+network = ["ai.google.dev", "generativelanguage.googleapis.com"]
+
+[[task]]
+id = "T14"
+brief = "ops/tasks/T14-gemini-in-pipeline.md"
+builder = "builder_core"
+core = true
+needs = ["T05", "T07"]
+paths = ["src/origin/orchestrator/", "tests/orchestrator/"]
+env = ["GEMINI_API_KEY"]
+gate_network = true
+
+[[task]]
+id = "T08"
+brief = "ops/tasks/T08-discovery.md"
+builder = "builder_small"
+needs = []
+paths = ["src/origin/discovery/", "tests/discovery/"]
+
+[[task]]
+id = "T09"
+brief = "ops/tasks/T09-web.md"
+builder = "builder_gemini"
+needs = []
+paths = ["web/"]
+network = ["registry.npmjs.org"]
+test_first = false
+gate = ["npm --prefix web ci", "npm --prefix web run build"]
+gate_network = true
+
+[[task]]
+id = "T10"
+brief = "ops/tasks/T10-investigation-loop.md"
+builder = "builder_core"
+core = true
+needs = ["T14", "T06", "T08"]
+paths = ["src/origin/orchestrator/", "tests/orchestrator/"]
+
+[[task]]
+id = "T11"
+brief = "ops/tasks/T11-demo.md"
+builder = "builder_core"
+needs = ["T06", "T09", "T14"]   # the demo must show Gemini, but not wait on T10
+paths = ["demo/", "tests/demo/", "web/", "src/origin/api/"]
+network = ["registry.npmjs.org"]
+
+[[task]]
+id = "T12"
+brief = "ops/tasks/T12-submission.md"
+builder = "builder_small"
+needs = ["T11", "T13"]
+paths = ["submission/", "README.md"]
+test_first = false
+
+[[task]]
+id = "T13"
+brief = "ops/tasks/T13-deploy.md"
+builder = "builder_core"
+core = true
+needs = ["T11"]
+paths = ["deploy/", "Dockerfile", ".dockerignore", "src/origin/api/", "tests/deploy/", "tests/api/"]

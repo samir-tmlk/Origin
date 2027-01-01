@@ -1,0 +1,38 @@
+{
+  "investigation": {
+    "id": "inv_fixture",
+    "submission": {"id": "sub", "path": "fixture/montage.mp4", "duration": 20.0, "sha256": "fixture"},
+    "state": "complete",
+    "created_at": "2027-01-01T00:00:00Z"
+  },
+  "timeline": {
+    "submission_asset_id": "sub",
+    "duration": 20.0,
+    "blocks": [
+      {"query": {"start": 0, "end": 7}, "source_id": "src_a", "reference": {"start": 40, "end": 47}, "audio_source_id": "src_a", "audio_reference": {"start": 40, "end": 47}, "correspondence_ids": ["c1"]},
+      {"query": {"start": 7, "end": 14}, "source_id": "src_a", "reference": {"start": 12, "end": 19}, "correspondence_ids": ["c2"]},
+      {"query": {"start": 14, "end": 20}}
+    ],
+    "edits": [
+      {"kind": "reordered", "query": {"start": 7, "end": 14}, "source_id": "src_a", "reference": {"start": 12, "end": 19}, "evidence_ids": ["e1", "e2"]},
+      {"kind": "removed", "source_id": "src_a", "reference": {"start": 19, "end": 40}, "evidence_ids": ["e1", "e2"]}
+    ]
+  },
+  "sources": [
+    {"id": "src_a", "connector": "corpus", "title": "FIXTURE source, not a real result", "first_observed_at": "2027-01-01T00:00:00Z", "asset_id": "asset_a"}
+  ],
+  "correspondences": [
+    {"id": "c1", "source_id": "src_a", "modality": "visual", "query": {"start": 0, "end": 7}, "reference": {"start": 40, "end": 47}, "score": 0.9, "evidence_ids": ["e1"]},
+    {"id": "c2", "source_id": "src_a", "modality": "visual", "query": {"start": 7, "end": 14}, "reference": {"start": 12, "end": 19}, "score": 0.9, "evidence_ids": ["e2"]}
+  ],
+  "evidence": [
+    {"id": "e1", "tier": "measured", "producer": "aligner", "summary": "FIXTURE alignment 1", "created_at": "2027-01-01T00:00:00Z"},
+    {"id": "e2", "tier": "measured", "producer": "aligner", "summary": "FIXTURE alignment 2", "created_at": "2027-01-01T00:00:00Z"}
+  ],
+  "findings": [
+    {"id": "f1", "statement": "FIXTURE: two passages of one source appear in reverse order.", "status": "supported", "evidence_ids": ["e1", "e2"]}
+  ],
+  "searched_scope": ["fixture corpus"],
+  "unresolved": ["No source found for 14-20 s."],
+  "stop_reason": "fixture"
+}
