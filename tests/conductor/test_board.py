@@ -47,3 +47,9 @@ def test_publishing_replaces_a_branch_and_leaves_the_checkout_alone(tmp_path):
     assert json.loads(sh(bare, "show", "status:status.json")) == {"n": 2}
     assert sh(bare, "rev-list", "--count", "status").strip() == "1"
     assert not (root / "status.json").exists()
+
+
+def test_the_launchd_job_sets_its_own_folder_and_path():
+    argv = board.start_command(Path("/tmp/a b"), "/tmp/a b/python", "/opt/x/bin:/usr/bin")
+    assert argv[:4] == ["launchctl", "submit", "-l", board.JOB]
+    assert "cd '/tmp/a b' && PATH=/opt/x/bin:/usr/bin exec '/tmp/a b/python'" in argv[-1]

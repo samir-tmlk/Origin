@@ -3,7 +3,7 @@
 `./start.sh` starts or resumes it. Read `ops/run/STATUS.md` for progress and `ops/run/INBOX.md` for questions.
 
 Progress page, for phone or computer: https://samir-tmlk.github.io/Origin/
-It is fed by `ops/conductor/board.py`, which `start.sh` launches. Stop it with `pkill -f ops.conductor.board`.
+It is fed by `ops/conductor/board.py`, which `start.sh` launches. It runs as a launchd job until logout. Stop it with `uv run python -m ops.conductor.board stop`.
 
 ## One task
 

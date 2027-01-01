@@ -1,6 +1,7 @@
 """Publish a sanitized picture of the build for the progress page. Runs beside the runner, never inside it.
 
-python -m ops.conductor.board          start publishing in the background
+python -m ops.conductor.board          start publishing in the background (launchd restarts it if it dies)
+python -m ops.conductor.board stop     stop publishing
 python -m ops.conductor.board once     publish one snapshot now
 python -m ops.conductor.board page     (re)publish the web page itself
 
@@ -10,6 +11,7 @@ The page is public: only task states, model names, counts and times leave this m
 import fcntl
 import json
 import os
+import shlex
 import subprocess
 import sys
 import time
@@ -18,6 +20,7 @@ from datetime import UTC, datetime
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[2]
+JOB = "dev.origin.board"
 EVENT_FIELDS = ("task", "event", "role", "model", "count")
 CHECK_SECONDS, MIN_PUSH_SECONDS, HEARTBEAT_SECONDS = 20, 60, 300
 
@@ -123,13 +126,21 @@ def loop():
         time.sleep(CHECK_SECONDS)
 
 
+def start_command(root: Path, python: str, path: str) -> list[str]:
+    """A launchd job that lasts until logout. launchd gives it no shell, folder or PATH of its own."""
+    log = str(root / "ops" / "run" / "board.log")
+    script = f"cd {shlex.quote(str(root))} && PATH={shlex.quote(path)} exec {shlex.quote(python)} -m ops.conductor.board loop"
+    return ["launchctl", "submit", "-l", JOB, "-o", log, "-e", log, "--", "/bin/sh", "-c", script]
+
+
 def main():
     action = sys.argv[1] if len(sys.argv) > 1 else "start"
     if action == "start":
         (ROOT / "ops" / "run").mkdir(parents=True, exist_ok=True)
-        with (ROOT / "ops" / "run" / "board.log").open("a") as log:
-            subprocess.Popen([sys.executable, "-m", "ops.conductor.board", "loop"], cwd=ROOT,
-                             stdin=subprocess.DEVNULL, stdout=log, stderr=log, start_new_session=True)
+        if subprocess.run(["launchctl", "list", JOB], capture_output=True, check=False).returncode:
+            subprocess.run(start_command(ROOT, sys.executable, os.environ["PATH"]), check=True)
+    elif action == "stop":
+        subprocess.run(["launchctl", "remove", JOB], check=False)
     elif action == "loop":
         loop()
     elif action == "once":
