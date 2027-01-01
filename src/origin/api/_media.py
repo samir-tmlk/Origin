@@ -1,7 +1,9 @@
 """Which file an asset id may open, and serving it by byte range."""
 
 import hashlib
+import os
 import re
+import stat
 from collections.abc import Iterator, Mapping
 from functools import lru_cache
 from pathlib import Path
@@ -28,6 +30,19 @@ def _inside(path: Path, roots: list[Path]) -> Path | None:
     return None
 
 
+def _own_file(media_dir: Path, asset_id: str) -> Path | None:
+    """The regular file stored under exactly this name. A symlink, a hard link or a differently cased
+    name can open another asset's bytes, which the checks on this asset id say nothing about."""
+    try:
+        if asset_id not in os.listdir(media_dir):
+            return None
+        path = media_dir.resolve() / asset_id
+        info = path.lstat()
+    except OSError:
+        return None
+    return path if stat.S_ISREG(info.st_mode) and info.st_nlink == 1 else None
+
+
 @lru_cache(maxsize=256)
 def _sha256(path: Path, _version: tuple[int, ...]) -> str:
     """Cached, so that seeking does not re-read the whole file; `_version` changes when the file does."""
@@ -46,8 +61,8 @@ def _submission_file(submission: MediaAsset, data_dir: Path, media_dir: Path) ->
     named_for_it = path.parent == media_dir.resolve() and path.name == submission.id
     if not (named_for_it or path.is_relative_to(uploads.resolve())):
         return None
-    stat = path.stat()
-    version = (stat.st_dev, stat.st_ino, stat.st_size, stat.st_mtime_ns, stat.st_ctime_ns)
+    info = path.stat()
+    version = (info.st_dev, info.st_ino, info.st_size, info.st_mtime_ns, info.st_ctime_ns)
     return path if _sha256(path, version) == submission.sha256.lower() else None
 
 
@@ -73,7 +88,7 @@ def locate(
     if asset_id == submission.id:
         path = _submission_file(submission, data_dir, media_dir)
     elif _ASSET_ID.fullmatch(asset_id):
-        path = _inside(media_dir / asset_id, [media_dir])
+        path = _own_file(media_dir, asset_id)
     if path is None:
         raise HTTPException(404, "media is not available")
     return path

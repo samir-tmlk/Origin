@@ -9,7 +9,17 @@ from fastapi.testclient import TestClient
 from origin.api import _fixture, create_app
 from origin.api._guards import check_public_url
 from origin.api._otio import to_otio
-from origin.contracts import ConnectorPolicy, Finding, Investigation, MediaAsset, Source, Status
+from origin.contracts import (
+    ConnectorPolicy,
+    Correspondence,
+    Finding,
+    Interval,
+    Investigation,
+    MediaAsset,
+    Modality,
+    Source,
+    Status,
+)
 from origin.ledger import Ledger, fold_report
 
 NOW = datetime(2027, 1, 1, tzinfo=UTC)
@@ -188,3 +198,51 @@ def test_a_replay_that_breaks_is_reported_as_failed(tmp_path):
     report = fold_report(ledger.read(investigation.id))
     assert report.investigation.state == "failed"
     assert report.unresolved == ["fixture_pipeline failed: OSError"]
+
+
+@pytest.mark.parametrize("alias", ["symlink", "hard link", "other case"])
+def test_an_allowed_asset_id_cannot_open_a_forbidden_assets_file(tmp_path, alias):
+    media = tmp_path / "media"
+    media.mkdir()
+    (media / "forbidden").write_bytes(b"secret")
+    name = "FORBIDDEN" if alias == "other case" else "allowed"
+    if alias == "symlink":
+        (media / name).symlink_to(media / "forbidden")
+    elif alias == "hard link":
+        (media / name).hardlink_to(media / "forbidden")
+    ledger = Ledger(tmp_path / "ledger.sqlite")
+    seed(ledger)
+    for connector, asset_id in (("corpus", name), ("youtube", "forbidden")):
+        source = Source(id=connector, connector=connector, asset_id=asset_id, first_observed_at=NOW)
+        ledger.append("inv", "source", source.model_dump(mode="json"))
+    allow = ConnectorPolicy(connector="corpus", may_fetch_media=True, may_persist=True)
+    app = create_app(data_dir=tmp_path, ledger=ledger, policies={"corpus": allow}, fixture_mode=False)
+    with TestClient(app) as client:
+        response = client.get(f"/investigations/inv/media/{name}")
+    assert response.status_code == 404
+    assert b"secret" not in response.content
+
+
+def test_sound_matched_over_part_of_a_block_is_exported_only_there():
+    report = _fixture.load()
+    report.correspondences.append(
+        Correspondence(
+            id="a1",
+            source_id="src_a",
+            modality=Modality.AUDIO,
+            query=Interval(start=9, end=14),
+            reference=Interval(start=100, end=105),
+            score=0.9,
+            evidence_ids=["e2"],
+        )
+    )
+    block = report.timeline.blocks[1]
+    block.audio_source_id, block.audio_reference = "src_a", Interval(start=100, end=105)
+    block.correspondence_ids.append("a1")
+
+    timeline = otio.adapters.read_from_string(to_otio(report, True), adapter_name="otio_json")
+
+    sound = timeline.audio_tracks()[0]
+    assert [item.duration().to_seconds() for item in sound] == [7, 2, 5, 6]
+    assert [isinstance(item, otio.schema.Clip) for item in sound] == [True, False, True, False]
+    assert not sound[2].effects  # five seconds of source in five seconds: no speed change

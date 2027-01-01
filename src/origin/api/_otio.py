@@ -8,7 +8,7 @@ from urllib.parse import urlsplit
 
 import opentimelineio as otio
 
-from origin.contracts import Report, Source
+from origin.contracts import Block, Modality, Report, Source
 
 
 def _publication_url(source: Source | None) -> str | None:
@@ -21,21 +21,49 @@ def _publication_url(source: Source | None) -> str | None:
     return source.url if parts.scheme in ("http", "https") and parts.netloc else None
 
 
+def _heard(report: Report, block: Block) -> tuple[float, float]:
+    """The part of the block the attributed sound fills, which its audio match may show to be less
+    than all of it. Without an audio match the sound runs with the picture, over the whole block."""
+    start, end = block.query.start, block.query.end
+    for match in report.correspondences:
+        if (
+            match.id in block.correspondence_ids
+            and match.modality is Modality.AUDIO
+            and match.source_id == block.audio_source_id
+        ):
+            speed = (match.reference.end - match.reference.start) / (match.query.end - match.query.start)
+            first, last = (
+                match.query.start + (t - match.reference.start) / speed
+                for t in (block.audio_reference.start, block.audio_reference.end)
+            )
+            if max(first, start) < min(last, end):
+                return max(first, start), min(last, end)
+    return start, end
+
+
+def _gap(ticks: int, rate: float) -> otio.schema.Gap:
+    duration = otio.opentime.RationalTime(ticks, rate)
+    gap = otio.schema.Gap(source_range=otio.opentime.TimeRange(duration=duration))
+    gap.name = "unattributed"
+    return gap
+
+
 def _track(report: Report, kind: str, audio: bool, rate: float) -> otio.schema.Track:
     sources = {s.id: s for s in report.sources}
     track = otio.schema.Track(name="sound" if audio else "picture", kind=kind)
     cursor = 0  # in units of 1/rate; rounding each boundary once means no drift accumulates
     for block in report.timeline.blocks:
-        end = round(block.query.end * rate)
-        duration = otio.opentime.RationalTime(end - cursor, rate)
+        begin, end = cursor, round(block.query.end * rate)
         cursor = end
         source_id = block.audio_source_id if audio else block.source_id
         reference = block.audio_reference if audio else block.reference
         if source_id is None or reference is None:
-            gap = otio.schema.Gap(source_range=otio.opentime.TimeRange(duration=duration))
-            gap.name = "unattributed"
-            track.append(gap)
+            track.append(_gap(end - begin, rate))
             continue
+        first, last = _heard(report, block) if audio else (block.query.start, block.query.end)
+        lead = round((first - block.query.start) * rate)
+        tail = round((block.query.end - last) * rate)
+        duration = otio.opentime.RationalTime(end - begin - lead - tail, rate)
         source = sources.get(source_id)
         origin = {"source_id": source_id, "correspondence_ids": block.correspondence_ids}
         if url := _publication_url(source):
@@ -49,10 +77,14 @@ def _track(report: Report, kind: str, audio: bool, rate: float) -> otio.schema.T
             ),
             metadata={"origin": origin},
         )
-        speed = (reference.end - reference.start) / (block.query.end - block.query.start)
+        speed = (reference.end - reference.start) / (last - first)
         if abs(speed - 1) > 0.01:
             clip.effects.append(otio.schema.LinearTimeWarp(time_scalar=speed))
+        if lead > 0:
+            track.append(_gap(lead, rate))
         track.append(clip)
+        if tail > 0:
+            track.append(_gap(tail, rate))
     return track
 
 
