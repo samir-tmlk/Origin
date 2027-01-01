@@ -15,6 +15,8 @@ files are kept.
 | `lookalike_group` | Different recordings that are easy to confuse: same speaker, room, event or series |
 
 The splits share some speakers and series (the weekly addresses, for instance), but no recording.
+`final` has speeches, statements and interviews but no hearing. C-SPAN's own coverage of committee hearings is
+left out even where Commons calls it public domain, because that claim is doubtful.
 
 When adding a video, check that it shares no footage with the others in its split. Otherwise the generated
 ground truth is ambiguous and a correct answer can be scored as wrong. Title and end cards that a series

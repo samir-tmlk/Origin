@@ -1,7 +1,7 @@
 # Evaluation
 
 ```
-python corpus/fetch.py                               # about 0.6 GB into $ORIGIN_DATA_DIR/corpus
+python corpus/fetch.py                               # about 0.75 GB into $ORIGIN_DATA_DIR/corpus
 python -m eval.montage --split tune --seed 7 --out DIR
 python -m eval.score --split tune --json
 ```
