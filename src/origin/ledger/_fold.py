@@ -1,0 +1,99 @@
+"""Fold ledger events into a Report. Pure: the same events always give the same report.
+
+A later entry with the same identity replaces the earlier one in the report; both stay in the ledger.
+"""
+
+from collections.abc import Iterable
+
+from origin.contracts import (
+    Correspondence,
+    Evidence,
+    Finding,
+    Investigation,
+    LedgerEvent,
+    ProvenanceEdge,
+    Report,
+    Source,
+    Timeline,
+)
+
+
+def fold_report(events: Iterable[LedgerEvent], investigation: Investigation | None = None) -> Report:
+    """Raises ValueError if the events break a contract or belong to more than one investigation.
+
+    `stage` payloads may carry `investigation`, `state`, `searched_scope`, `unresolved` and
+    `stop_reason`. `failure` payloads carry `component` and `message`.
+    """
+    investigation_id = investigation.id if investigation else None
+    state = investigation.state if investigation else None
+    sources: dict[str, Source] = {}
+    evidence: dict[str, Evidence] = {}
+    correspondences: dict[str, Correspondence] = {}
+    findings: dict[str, Finding] = {}
+    edges: dict[tuple[str, str, str], ProvenanceEdge] = {}
+    timeline: Timeline | None = None
+    searched_scope: list[str] = []
+    unresolved: list[str] = []
+    stop_reason: str | None = None
+    failures: list[str] = []
+
+    for event in events:
+        investigation_id = investigation_id or event.investigation_id
+        if event.investigation_id != investigation_id:
+            raise ValueError("events belong to more than one investigation")
+        payload = event.payload
+        match event.kind:
+            case "stage":
+                if "investigation" in payload:
+                    investigation = Investigation.model_validate(payload["investigation"])
+                    if investigation.id != investigation_id:
+                        raise ValueError("stage event describes a different investigation")
+                    state = investigation.state
+                state = payload.get("state", state)
+                searched_scope = payload.get("searched_scope", searched_scope)
+                unresolved = payload.get("unresolved", unresolved)
+                stop_reason = payload.get("stop_reason", stop_reason)
+                # A run with a failed component never counts as complete.
+                if failures and state == "complete":
+                    state = "partial"
+            case "source":
+                source = Source.model_validate(payload)
+                sources[source.id] = source
+            case "evidence":
+                item = Evidence.model_validate(payload)
+                evidence[item.id] = item
+            case "correspondence":
+                correspondence = Correspondence.model_validate(payload)
+                correspondences[correspondence.id] = correspondence
+            case "timeline":
+                timeline = Timeline.model_validate(payload)
+            case "finding":
+                finding = Finding.model_validate(payload)
+                if finding.supersedes:
+                    findings.pop(finding.supersedes, None)
+                findings[finding.id] = finding
+            case "edge":
+                edge = ProvenanceEdge.model_validate(payload)
+                edges[edge.from_source_id, edge.to_source_id, edge.relation] = edge
+            case "failure":
+                component = payload.get("component", "unknown component")
+                failures.append(f"{component} failed: {payload.get('message', 'no message recorded')}")
+                if state != "failed":
+                    state = "partial"
+            case "hypothesis" | "lead":
+                pass  # working notes of the investigation; a Report has no field for them
+
+    if investigation is None:
+        raise ValueError("no event describes the investigation")
+    return Report(
+        investigation=Investigation.model_validate({**investigation.model_dump(), "state": state}),
+        timeline=timeline,
+        sources=list(sources.values()),
+        correspondences=list(correspondences.values()),
+        evidence=list(evidence.values()),
+        findings=list(findings.values()),
+        edges=list(edges.values()),
+        searched_scope=searched_scope,
+        unresolved=unresolved + [f for f in dict.fromkeys(failures) if f not in unresolved],
+        stop_reason=stop_reason,
+    )
