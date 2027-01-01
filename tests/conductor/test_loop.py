@@ -300,6 +300,23 @@ def test_a_milestone_can_notify_the_person(repo):
     assert ("human", "add your credits") in script.calls
 
 
+def test_interrupted_test_writing_is_redone(repo):
+    c = Conductor(repo, config=CONFIG, plan=[TASK], run_agent=Script(), sleep=lambda s: None)
+    half = c.checkout("T1") / "tests" / "acceptance" / "t1"
+    half.mkdir(parents=True)
+    (half / "test_half.py").write_text("def test_")
+    c.of("T1")["phase"] = "tests"
+    c.run(only={"T1"})
+    assert c.of("T1")["phase"] == "merged"
+    assert not on_main(repo, "tests/acceptance/t1/test_half.py")
+
+
+def test_a_silent_reviewer_is_replaced_not_trusted(repo):
+    script = Script(reviewer=[lambda cwd: Reply(False, "agy: no output produced"), DEFAULTS["reviewer"]])
+    assert conduct(repo, script).of("T1")["phase"] == "merged"
+    assert [m for r, m in script.calls if r == "reviewer"] == ["neon", "astra"]
+
+
 def test_parse_takes_the_last_block_and_rejects_prose():
     assert parse('```json\n{"a":1}\n```\n```json\n{"a":2}\n```') == {"a": 2}
     assert parse("approve") is None

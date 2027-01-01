@@ -78,7 +78,7 @@ paths = ["src/origin/discovery/", "tests/discovery/"]
 [[task]]
 id = "T09"
 brief = "ops/tasks/T09-web.md"
-builder = "builder_gemini"
+builder = "builder_small"   # needs the network for npm, which Neon's sandbox does not give
 needs = []
 paths = ["web/"]
 network = ["registry.npmjs.org"]

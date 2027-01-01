@@ -186,14 +186,18 @@ class Conductor:
             # a second seat prefers a third vendor, and settles for any vendor except the builder's
             third = self.candidates(seat, used)
             exclude = used if third else {self.vendor(builder_model)}
-            for _ in range(2):
+            unreadable: set[str] = set()
+            while True:
+                names = [m for m in self.candidates(seat, exclude) if m not in unreadable]
+                if not names:
+                    raise Parked(f"{seat}: no model returned a readable verdict.")
                 name, reply = self.ask(task["id"], seat, prompts.reviewer(task["id"], brief, diff, task["paths"]),
-                                       cwd, not_vendors=exclude)
+                                       cwd, model=names[0], not_vendors=exclude)
+                self.discard(cwd)  # a reviewer changes nothing
                 verdict = parse(reply.text)
                 if verdict is not None and isinstance(verdict.get("findings"), list):
                     break
-            else:
-                raise Parked(f"{seat} never returned a readable verdict.")
+                unreadable.add(name)
             used.add(self.vendor(name))
             found = [f for f in verdict["findings"] if isinstance(f, dict) and f.get("severity") == "blocking"]
             blocking += [{"id": f"R{number}-{i}", **f} for i, f in enumerate(found, 1)]
@@ -208,6 +212,7 @@ class Conductor:
         ], indent=1)
         _name, reply = self.ask(task["id"], "arbiter", prompts.arbiter(task["id"], brief, case), cwd,
                                 not_vendors=(self.vendor(builder_model),))
+        self.discard(cwd)  # the work under dispute is committed; an arbiter changes nothing
         ruling = parse(reply.text) or {}
         return {str(i) for i in ruling.get("overturned", [])}
 
@@ -286,6 +291,10 @@ class Conductor:
     def run_task(self, task_id):
         task, state = self.tasks[task_id], self.of(task_id)
         cwd = self.checkout(task_id)
+        if state["phase"] == "tests":  # interrupted while writing them: half a test suite is not one
+            self.discard(cwd)
+        elif state["phase"] == "build" and state["attempts"]:
+            state["attempts"] -= 1  # an interrupted attempt does not count
         brief = (cwd / task["brief"]).read_text()
         ladder = self.config["roles"][task["builder"]]
         test_dir = self.test_dir(task_id)
@@ -338,13 +347,13 @@ class Conductor:
             failure = self.verify(task, cwd)
             disputes = [d for d in (parse(reply.text) or {}).get("dispute", []) if isinstance(d, dict)]
             if failure:
+                self.commit(cwd, f"{task_id}: work in progress ({name})")
                 tests = [d for d in disputes if str(d.get("id", "")).startswith("test:")]
                 if tests and self.arbitrate(task, cwd, brief, name, tests, []):
                     gates.git(cwd, "rm", "-rqf", test_dir)
                     self.commit(cwd, f"{task_id}: drop acceptance tests overturned by arbiter")
                     self.log(task_id, "tests_overturned")
                 state["feedback"] = f"Checks failed:\n{failure}"
-                self.commit(cwd, f"{task_id}: work in progress ({name})")
                 self.log(task_id, "checks_failed", why=failure[-300:])
                 continue
 

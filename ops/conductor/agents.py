@@ -42,7 +42,9 @@ def command(spec, prompt, write, network, out_file, timeout_min):
             argv += ["-c", "sandbox_workspace_write.network_access=true"]
         return [*argv, "-"], prompt
     if cli == "agy":
+        # headless agy cannot ask for approval: approve commands only when they stay inside its sandbox
         return ["agy", "-p", prompt, "--model", model, "--effort", effort, "--sandbox",
+                "--settings", json.dumps({"toolPermission": "proceed-in-sandbox"}),
                 "--mode", "accept-edits" if write else "plan", "--print-timeout", f"{timeout_min}m"], ""
     raise ValueError(f"unknown cli: {cli}")
 
