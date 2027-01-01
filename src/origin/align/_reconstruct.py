@@ -5,6 +5,7 @@ from dataclasses import dataclass, replace
 from itertools import pairwise
 
 from origin.contracts import (
+    EPSILON,
     Block,
     Correspondence,
     EditKind,
@@ -20,8 +21,8 @@ from ._lines import MIN_SCORE
 
 SWITCH_COST = 0.3  # score-seconds a new piece must earn
 SAME_CLOCK = 0.5  # picture and sound closer than this are in sync, given frame sampling
-SNAP_PICTURE = 0.3  # gaps this small are sampling error, not missing footage
-SNAP_SOUND = 0.75  # landmarks are irregular, so sound edges are less certain than picture edges
+EDGE = 0.25  # a boundary is known no better than the spacing of samples and landmarks
+FASTEST = 2.0  # highest playback speed considered
 MIN_SWAP = 1.0  # shorter sound overlaps are boundary error or a cross-fade
 MIN_JUMP = 0.5  # smallest source-clock jump reported as an edit
 CONTINUOUS = 0.25  # a source clock this close to unbroken ran on underneath a cutaway
@@ -94,12 +95,14 @@ def _in_sync(a: Correspondence, b: Correspondence, span: Span) -> bool:
     return a.source_id == b.source_id and all(abs(_ref(a, t) - _ref(b, t)) <= SAME_CLOCK for t in span)
 
 
-def _backed(corr: Correspondence, others: Iterable[Correspondence], span: Span) -> bool:
-    """Does any correspondence of the other modality put the same source at the same clock here?"""
-    return any(
-        _overlap((o.query.start, o.query.end), span) >= (span[1] - span[0]) / 2 and _in_sync(corr, o, span)
-        for o in others
-    )
+def _agreement(corr: Correspondence, others: Iterable[tuple[Correspondence, Span]], span: Span) -> list[Span]:
+    """Where in `span` one of `others`, within its own span, puts the same source at the same clock."""
+    shared = [(other, (max(span[0], s[0]), min(span[1], s[1]))) for other, s in others]
+    return _union(s for other, s in shared if s[1] > s[0] and _in_sync(corr, other, s))
+
+
+def _whole(corrs: Iterable[Correspondence]) -> list[tuple[Correspondence, Span]]:
+    return [(c, (c.query.start, c.query.end)) for c in corrs]
 
 
 def _choose(
@@ -130,38 +133,6 @@ def _choose(
     return list(max([idle, *best.values()], key=lambda v: v[0])[1])
 
 
-def _close_gaps(pieces: list[Piece], limit: float, duration: float) -> list[Piece]:
-    out = list(pieces)
-    for i, piece in enumerate(out):
-        following = out[i + 1].start if i + 1 < len(out) else duration
-        if 0 < following - piece.end <= limit:
-            piece = replace(piece, end=following)
-        if i == 0 and 0 < piece.start <= limit and piece.ref(0.0) >= 0:
-            piece = replace(piece, start=0.0)
-        out[i] = piece
-    return out
-
-
-def _snap(sound: list[Piece], picture: list[Piece], duration: float) -> list[Piece]:
-    """Put sound boundaries on picture cuts when they differ by no more than sampling error."""
-    cuts = [0.0, duration, *(t for p in picture for t in p.span)]
-
-    def snapped(t: float) -> float:
-        near = min(cuts, key=lambda c: abs(c - t))
-        return near if abs(near - t) <= SNAP_SOUND else t
-
-    out: list[Piece] = []
-    for piece in _close_gaps(sound, SNAP_SOUND, duration):
-        start, end = snapped(piece.start), snapped(piece.end)
-        if piece.ref(start) < 0:
-            start = piece.start
-        if out:
-            start = max(start, out[-1].end)
-        if end > start:
-            out.append(replace(piece, start=start, end=end))
-    return out
-
-
 class _Reconstruction:
     def __init__(self, asset: MediaAsset, corrs: list[Correspondence], measure: Measure):
         self.asset, self.measure = asset, measure
@@ -183,9 +154,10 @@ class _Reconstruction:
         duration = self.asset.duration
 
         def bonus(c: Correspondence, span: Span) -> float:
-            return 0.15 * _backed(c, self.audio, span) + 0.05 * min(seconds[c.source_id] / duration, 1.0)
+            heard = sum(b - a for a, b in _agreement(c, _whole(self.audio), span)) / (span[1] - span[0])
+            return 0.15 * heard + 0.05 * min(seconds[c.source_id] / duration, 1.0)
 
-        return _close_gaps(_choose(self.visual, duration, bonus), SNAP_PICTURE, duration)
+        return _choose(self.visual, duration, bonus)
 
     def _choose_sound(self) -> list[Piece]:
         """Sound that fits the picture needs no edit to explain it, so it wins over a rival match."""
@@ -194,41 +166,44 @@ class _Reconstruction:
             return 0.5 * any(_overlap(p.span, span) > 0 and _in_sync(p.corr, c, span) for p in self.picture)
 
         cuts = [t for p in self.picture for t in p.span]
-        chosen = _choose(self.audio, self.asset.duration, bonus, cuts)
-        return _snap(chosen, self.picture, self.asset.duration)
+        return _choose(self.audio, self.asset.duration, bonus, cuts)
 
-    def _replaced(self, picture: Piece, sound: Piece) -> Span | None:
-        """The span over which the sound demonstrably comes from somewhere other than the picture."""
+    def _replaced(self, picture: Piece, sound: Piece) -> list[Span]:
+        """Where the sound demonstrably comes from somewhere other than the picture."""
         span = max(picture.start, sound.start), min(picture.end, sound.end)
         if span[1] - span[0] < MIN_SWAP or _in_sync(picture.corr, sound.corr, span):
-            return None
-        # Two indexed copies of one video: the sound's source shows this very picture too.
-        if _backed(sound.corr, self.visual, span):
-            return None
-        return span
+            return []
+        # Two indexed copies of one video: where the sound's source shows this very picture too, nothing
+        # is replaced. That holds only for as long as the second copy was actually matched.
+        copies = _agreement(sound.corr, _whole(self.visual), span)
+        return [s for s in _subtract(span, copies) if s[1] - s[0] >= MIN_SWAP]
 
     def _regions(self) -> list[tuple[float, float, Piece | None]]:
-        """The whole submission, cut wherever the picture changes or the sound stops belonging to it."""
+        """The whole submission, cut wherever the picture changes and wherever sound starts or stops.
+
+        Pieces keep their measured boundaries and holes stay holes. Only differences within EPSILON,
+        which the contract allows as rounding, do not become blocks.
+        """
         regions: list[tuple[float, float, Piece | None]] = []
         cursor = 0.0
         for piece in self.picture:
-            if piece.start > cursor:
+            if piece.start - cursor > EPSILON - 1e-6:
                 regions.append((cursor, piece.start, None))
             regions.append((piece.start, piece.end, piece))
             cursor = piece.end
-        if cursor < self.asset.duration:
+        if self.asset.duration - cursor > EPSILON - 1e-6 or not regions:
             regions.append((cursor, self.asset.duration, None))
 
+        edges = sorted(t for sound in self.sound for t in sound.span)
         out = []
         for start, end, piece in regions:
-            cuts = {start, end}
-            for sound in self.sound:
-                span = max(start, sound.start), min(end, sound.end)
-                separate = self._replaced(piece, sound) if piece else span[1] - span[0] >= MIN_SWAP
-                if separate:
-                    cuts.update(span)
-            edges = sorted(cuts)
-            out += [(a, b, piece) for a, b in pairwise(edges)]
+            cuts = [start, end]
+            # A sound edge this close to another cut cannot be told apart from it. The block's audio
+            # reference still covers only the measured part of the sound.
+            for t in edges:
+                if start < t < end and all(abs(t - c) > EDGE - 1e-6 for c in cuts):
+                    cuts.append(t)
+            out += [(a, b, piece) for a, b in pairwise(sorted(cuts))]
         return out
 
     def blocks(self) -> list[Block]:
@@ -244,7 +219,7 @@ class _Reconstruction:
         heard = max(self.sound, key=lambda s: _overlap(s.span, (start, end)), default=None)
         if heard:
             a, b = max(start, heard.start), min(end, heard.end)
-            if b - a >= min(MIN_SWAP, (end - start) / 2):
+            if b - a >= (end - start) / 2:  # less is only the tail of a neighbour's sound
                 audio_source = heard.corr.source_id
                 audio_reference = Interval(start=max(heard.ref(a), 0.0), end=heard.ref(b))
                 used.append(heard.corr.id)
@@ -289,6 +264,12 @@ class _Reconstruction:
     def derive_edits(self) -> None:
         for piece in self.picture:
             self._treatment(piece)
+        shown = [(p.corr, p.span) for p in self.picture]
+        for sound in self.sound:
+            # Where sound runs along with its own picture, the picture already reports the speed.
+            for a, b in _subtract(sound.span, _agreement(sound.corr, shown, sound.span)):
+                if b - a >= MIN_SWAP:
+                    self._speed(replace(sound, start=a, end=b), "sound")
         self._order(self.picture, "picture")
         # Where the picture is unknown, the sound alone can still show a cut in its source.
         unseen = [
@@ -301,19 +282,25 @@ class _Reconstruction:
             self._swap(sound)
         self.edits.sort(key=lambda e: e.query.start)
 
-    def _treatment(self, piece: Piece) -> None:
-        source, speed = piece.corr.source_id, piece.corr.speed
+    def _speed(self, piece: Piece, what: str) -> None:
+        source, speed, query = piece.corr.source_id, piece.corr.speed, piece.corr.query
+        if abs(speed - piece.rate) * (query.end - query.start) > CONTINUOUS:
+            speed = piece.rate  # the stated speed contradicts the intervals, which all arithmetic here uses
         change = abs(speed - 1)
         if change >= MIN_SPEED_CHANGE and change * (piece.end - piece.start) >= CONTINUOUS:
             self._edit(
                 EditKind.SPEED,
-                f"{source} plays at {speed:g}x",
+                f"{what} of {source} plays at {speed:g}x",
                 {"speed": speed},
                 [piece],
                 piece.span,
                 source,
                 piece.ref_span,
             )
+
+    def _treatment(self, piece: Piece) -> None:
+        source = piece.corr.source_id
+        self._speed(piece, "picture")
         if piece.corr.mirrored:
             self._edit(
                 EditKind.MIRRORED,
@@ -376,19 +363,25 @@ class _Reconstruction:
             return
         track = self.picture if what == "picture" else self.sound
         unknown = max(0.0, elapsed - sum(max(0.0, _overlap(p.span, between)) for p in track))
+        # Unattributed time in between might hold any part of the gap: what was left out is not established.
+        if unknown > EDGE + 1e-6:
+            return
         # Not removed: whatever the submission shows or plays elsewhere.
         kept = _union(p.ref_span for p in (*self.picture, *self.sound) if p.corr.source_id == source)
         for a, b in _subtract((left, resumed), kept):
-            # Unattributed time in between might hold some of it, so the gap has to exceed that time.
-            if b - a - unknown * previous.rate < MIN_JUMP:
+            # Even a hole as small as the sampling error could hide a little of it.
+            least = b - a - unknown * FASTEST
+            if least < MIN_JUMP:
                 continue
+            bound = f", at least {least:.2f}s of it" if unknown > EPSILON else ""
             self._edit(
                 EditKind.REMOVED,
-                f"{a:.2f}-{b:.2f}s of {source} is skipped ({what})",
+                f"{a:.2f}-{b:.2f}s of {source} is skipped ({what}){bound}",
                 {
                     "source_left_at": left,
                     "source_resumes_at": resumed,
-                    "omitted_seconds": b - a,
+                    "omitted_seconds_at_least": least,
+                    "omitted_seconds_at_most": b - a,
                     "unattributed_seconds_between": unknown,
                 },
                 [previous, piece],
@@ -401,13 +394,12 @@ class _Reconstruction:
         """One edit per stretch of foreign sound, even when several shots play over it."""
         stretches: list[tuple[Span, list[Piece]]] = []
         for picture in self.picture:
-            if not (span := self._replaced(picture, sound)):
-                continue
-            if stretches and span[0] - stretches[-1][0][1] < 1e-6:
-                (start, _), shots = stretches[-1]
-                stretches[-1] = ((start, span[1]), [*shots, picture])
-            else:
-                stretches.append((span, [picture]))
+            for span in self._replaced(picture, sound):
+                if stretches and span[0] - stretches[-1][0][1] <= EPSILON:
+                    (start, _), shots = stretches[-1]
+                    stretches[-1] = ((start, span[1]), [*shots, picture])
+                else:
+                    stretches.append((span, [picture]))
         source = sound.corr.source_id
         for span, shots in stretches:
             heard = sound.ref(span[0]), sound.ref(span[1])

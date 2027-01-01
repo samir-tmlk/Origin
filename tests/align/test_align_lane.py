@@ -262,6 +262,119 @@ def test_malformed_hash_is_an_error_not_an_empty_result():
         Aligner().align([bad], "s", [good])
 
 
+def frames(asset_id, signal, fps=4):
+    times = [i / fps for i in range(len(signal))]
+    return Fingerprint(asset_id=asset_id, modality=Modality.VISUAL, times=times, hashes=to_hex(signal))
+
+
+@pytest.mark.parametrize("noise", [0.0, 0.08, 0.15])
+@pytest.mark.parametrize("held", [2, 3, 6, 20])
+@pytest.mark.parametrize("asked", [1, 2, 3, 6, 12])
+def test_static_run_between_other_shots_is_not_attributed(asked, held, noise):
+    """A black intro or a held title: the surroundings differ, the matched frames do not."""
+    rng = np.random.default_rng(asked * 100 + held)
+    still = rng.normal(size=256)
+
+    def run(seconds):
+        return still + noise * rng.normal(size=(seconds * 4, 256))
+
+    def other(seconds):
+        return rng.normal(size=(seconds * 4, 256))
+
+    reference = frames("r", np.vstack([other(5), run(held), other(1), run(held), other(5)]))
+    for query in (run(asked), np.vstack([other(4), run(asked), other(4)])):
+        assert Aligner().align([frames("q", query)], "s", [reference]) == ([], [])
+
+
+@pytest.mark.parametrize("bad", [["", "0" * 128], ["0" * 62, "0" * 66], ["0" * 62 + "  ", "0" * 64]])
+def test_hash_lengths_that_cancel_out_are_an_error(bad):
+    good = Fingerprint(asset_id="r", modality=Modality.VISUAL, times=[0, 1], hashes=["0" * 64, "f" * 64])
+    broken = Fingerprint(asset_id="q", modality=Modality.VISUAL, times=[0, 1], hashes=bad)
+    for query, reference in ((broken, good), (good, broken)):
+        with pytest.raises(ValueError, match="hash"):
+            Aligner().align([query], "s", [reference])
+
+
+def test_sound_edges_inside_a_picture_are_kept():
+    timeline, _ = rebuild(
+        10,
+        match("v", "a", (0, 10), (20, 30)),
+        match("s", "a", (4, 6), (24, 26), Modality.AUDIO),
+    )
+    assert [(b.query.start, b.query.end, b.audio_source_id) for b in timeline.blocks] == [
+        (0, 4, None),
+        (4, 6, "a"),
+        (6, 10, None),
+    ]
+    assert [(b.reference.start, b.reference.end) for b in timeline.blocks] == [(20, 24), (24, 26), (26, 30)]
+    assert near(timeline.blocks[1].audio_reference, 24, 26, 1e-6)
+    assert timeline.edits == []
+
+
+def test_sound_edge_within_sampling_error_reports_only_what_was_measured():
+    timeline, _ = rebuild(
+        10, match("v", "a", (0, 10), (20, 30)), match("s", "a", (0.1, 9.8), (20.1, 29.8), Modality.AUDIO)
+    )
+    assert len(timeline.blocks) == 1
+    assert near(timeline.blocks[0].audio_reference, 20.1, 29.8, 1e-6)
+
+
+def test_second_copy_excuses_foreign_sound_only_where_it_was_matched():
+    timeline, _ = rebuild(
+        10,
+        match("v", "a", (0, 10), (20, 30)),
+        match("copy", "b", (0, 5), (0, 5), score=0.6),
+        match("s", "b", (0, 10), (0, 10), Modality.AUDIO),
+    )
+    assert kinds(timeline) == [EditKind.AUDIO_REPLACED]
+    assert near(timeline.edits[0].query, 5, 10, 1e-6)
+    assert near(timeline.edits[0].reference, 5, 10, 1e-6)
+
+
+def test_removal_is_not_claimed_across_unknown_time():
+    timeline, _ = rebuild(12, match("v1", "a", (0, 5), (0, 5)), match("v2", "a", (7, 12), (10, 15)))
+    assert timeline.edits == []
+
+
+def test_removal_across_one_lost_sample_states_its_bounds():
+    timeline, evidence = rebuild(
+        10.25, match("v1", "a", (0, 5), (0, 5)), match("v2", "a", (5.25, 10.25), (15, 20))
+    )
+    assert kinds(timeline) == [EditKind.REMOVED]
+    data = evidence[0].data
+    assert (data["omitted_seconds_at_least"], data["omitted_seconds_at_most"]) == (9.5, 10)
+    assert data["unattributed_seconds_between"] == 0.25
+
+
+def test_small_holes_stay_unattributed():
+    timeline, _ = rebuild(
+        10.45, match("v1", "a", (0.2, 5), (1, 5.8)), match("v2", "b", (5.25, 10.25), (3, 8))
+    )
+    assert [(b.query.start, b.query.end, b.source_id) for b in timeline.blocks] == [
+        (0, 0.2, None),
+        (0.2, 5, "a"),
+        (5, 5.25, None),
+        (5.25, 10.25, "b"),
+        (10.25, 10.45, None),
+    ]
+    assert near(timeline.blocks[1].reference, 1, 5.8, 1e-6)
+
+
+def test_sound_alone_shows_a_speed_change():
+    timeline, evidence = rebuild(10, match("s", "a", (0, 10), (5, 25), Modality.AUDIO))
+    assert kinds(timeline) == [EditKind.SPEED]
+    assert evidence[0].data["speed"] == 2
+    assert near(timeline.edits[0].query, 0, 10, 1e-6)
+    assert near(timeline.edits[0].reference, 5, 25, 1e-6)
+
+
+def test_picture_and_its_own_sound_share_one_speed_change():
+    timeline, _ = rebuild(
+        10, match("v", "a", (0, 10), (5, 25)), match("s", "a", (0, 10), (5, 25), Modality.AUDIO)
+    )
+    assert kinds(timeline) == [EditKind.SPEED]
+
+
 def test_two_minutes_against_half_an_hour_is_quick():
     source = Footage(60, 1800, motion=0.3, shot=60)
     rng = np.random.default_rng(1)

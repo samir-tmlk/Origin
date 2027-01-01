@@ -54,6 +54,10 @@ class VisualTrack:
     EDGE_REACH = 0.0
     PAIRS_PER_FRAME = 40
     MIN_INFORMATIVE = 4
+    # Mean gain over nearby content, relative to mean distance. Chosen on synthetic footage: static runs
+    # with noise mostly stayed below 0.26 (0.39 seen over six frames), an almost still camera began at 0.37.
+    MIN_GAIN = 0.25
+    SHORT_MATCH_GAIN = 1.5
 
     def __init__(self, query: Fingerprint, reference: Fingerprint):
         self.mirrored = query.mirrored != reference.mirrored
@@ -69,8 +73,12 @@ class VisualTrack:
     @staticmethod
     def _distances(q_hashes: list[str], r_hashes: list[str]) -> np.ndarray:
         def words(hashes):
-            packed = b"".join(bytes.fromhex(h) for h in hashes)
-            return np.frombuffer(packed, dtype=np.uint64).reshape(len(hashes), 4)
+            frames = [bytes.fromhex(h) for h in hashes]
+            for i, (text, frame) in enumerate(zip(hashes, frames, strict=True)):
+                # Checked one by one: joined, a short and a long hash could cancel out and shift every frame.
+                if len(text) != 64 or len(frame) != 32:
+                    raise ValueError(f"visual hash {i} is not 64 hex characters")
+            return np.frombuffer(b"".join(frames), dtype=np.uint64).reshape(len(frames), 4)
 
         q, r = words(q_hashes), words(r_hashes)
         out = np.empty((len(q), len(r)), dtype=np.uint8)
@@ -131,32 +139,51 @@ class VisualTrack:
         shift = (before - after) / (2 * rise) if rise > 2 else 0.0
         return Line(line.track, 1.0, offset + float(np.clip(shift, -0.5, 0.5)) * self.ref_dt)
 
-    def measure(self, line: Line, rows: np.ndarray) -> Measurement:
-        """A frame is informative when it fits this offset clearly better than offsets close by.
+    def _matching(self, line: Line, rows: np.ndarray) -> np.ndarray:
+        return rows[self._along(line, rows) < self.MATCH_BITS]
 
-        In a static run every offset fits equally well, so nothing is informative.
+    def _locating(self, line: Line, rows: np.ndarray) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
+        """(distance, distance to nearby content, informative) for each of the matching `rows`.
+
+        A frame is informative when it fits this offset clearly better than it fits both the reference
+        around it and the rest of the matched footage. The second comparison is what exposes a static run
+        between unrelated shots: its surroundings differ, but its own frames are interchangeable.
         """
-        distance = self._along(line, rows)
-        hit = distance < self.MATCH_BITS
-        hits = int(hit.sum())
-        if not hits:
-            return Measurement(0.0, False, {})
+        times = line.at(self.times[rows])
+        matched = self._nearest(times)
+        distance = self.distance[rows, matched].astype(float)
         nearby = []
         inner = max(0.75, 1.5 * self.ref_dt)
-        for row, d in zip(rows[hit], distance[hit], strict=True):
-            away = np.abs(self.ref_times - line.at(self.times[row]))
+        # A short match has no frames that far apart, so there closer ones have to do.
+        inner_matched = min(inner, max(float(np.ptp(times)) / 2, 1.5 * self.ref_dt))
+        for row, d, t in zip(rows, distance, times, strict=True):
+            away = np.abs(self.ref_times - t)
             around = self.distance[row, (away >= inner) & (away <= NEIGHBOURHOOD)]
+            within = away[matched]
+            others = self.distance[row, matched[(within >= inner_matched) & (within <= NEIGHBOURHOOD)]]
             # With nothing to compare against, the frame cannot show that this offset is special.
-            nearby.append(float(np.median(around)) if len(around) else d)
+            nearby.append(min(float(np.median(x)) if len(x) else d for x in (around, others)))
         nearby = np.asarray(nearby)
-        margin = np.maximum(4, 0.4 * distance[hit])
-        informative = int((nearby - distance[hit] >= margin).sum())
-        mean = float(distance[hit].mean())
+        return distance, nearby, nearby - distance >= np.maximum(4, 0.4 * distance)
+
+    def measure(self, line: Line, rows: np.ndarray) -> Measurement:
+        """In a static run every offset fits equally well, so nothing is informative.
+
+        With re-encoding noise the line search can still pick lucky frames out of a static run. Luck does not
+        raise the average much, except over few frames, so short matches need a clearer average gain.
+        """
+        matching = self._matching(line, rows)
+        hits = len(matching)
+        if not hits:
+            return Measurement(0.0, False, {})
+        distance, nearby, flags = self._locating(line, matching)
+        informative, mean = int(flags.sum()), float(distance.mean())
+        needed = mean * (self.MIN_GAIN + self.SHORT_MATCH_GAIN / hits)
         distinct = min(1.0, informative / 6, informative / hits / 0.5)
         score = hits / len(rows) * (1 - mean / 128) * distinct
         return Measurement(
             score,
-            informative >= self.MIN_INFORMATIVE,
+            informative >= self.MIN_INFORMATIVE and float((nearby - distance).mean()) >= needed,
             {
                 "compared_samples": len(rows),
                 "matched_samples": hits,
