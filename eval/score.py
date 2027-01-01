@@ -14,6 +14,7 @@ import random
 import sys
 import tempfile
 import time
+import traceback
 from collections import defaultdict
 from collections.abc import Callable, Iterable
 from dataclasses import dataclass
@@ -29,7 +30,7 @@ from eval.montage import build_montage
 from origin.contracts import Block, EditKind, EditOperation, Interval, Report, Timeline
 
 TOLERANCE = 0.5  # seconds
-EDIT_OVERLAP = 0.5  # intersection over union of the edited stretch of the montage
+MIN_OVERLAP = 0.5  # intersection over union of the stretch of the montage, for segments and edits
 TRANSFORMATIONS = {
     EditKind.CROPPED, EditKind.MIRRORED, EditKind.SPEED, EditKind.AUDIO_REPLACED, EditKind.REORDERED
 }  # fmt: skip
@@ -45,6 +46,7 @@ class Prediction:
     candidates: list[tuple[Interval, list[str]]] | None = None  # montage interval, source ids best first
     model_tokens: int | None = None
     api_calls: int | None = None
+    partial: bool = False  # the run says that part of it failed or was cut short
 
 
 Predictor = Callable[[Path, dict[str, Path]], Timeline | Report | Prediction]
@@ -57,8 +59,13 @@ def _overlap(a: Interval, b: Interval) -> float:
     return max(0.0, min(a.end, b.end) - max(a.start, b.start))
 
 
-def _close(a: Interval, b: Interval) -> bool:
-    return max(abs(a.start - b.start), abs(a.end - b.end)) <= TOLERANCE + 1e-9
+def _close(a: Interval, b: Interval, tolerance: float = TOLERANCE) -> bool:
+    return max(abs(a.start - b.start), abs(a.end - b.end)) <= tolerance + 1e-9
+
+
+def _same_stretch(a: Interval, b: Interval) -> bool:
+    joint = max(a.end, b.end) - min(a.start, b.start)
+    return _overlap(a, b) / joint >= MIN_OVERLAP - 1e-9
 
 
 def _pairs(predicted: list, truth: list, matches: Callable) -> list[tuple[int, int]]:
@@ -71,10 +78,17 @@ def _pairs(predicted: list, truth: list, matches: Callable) -> list[tuple[int, i
 
 
 def _same_segment(predicted: Block, truth: Block) -> bool:
+    """The right source interval, claimed for the stretch of the montage that really shows it.
+
+    In slow motion, half a second of source lasts longer in the montage, and the tolerance grows with it.
+    """
+    if predicted.source_id != truth.source_id:
+        return False
+    slowness = (truth.query.end - truth.query.start) / (truth.reference.end - truth.reference.start)
     return (
-        predicted.source_id == truth.source_id
-        and _close(predicted.reference, truth.reference)
-        and _overlap(predicted.query, truth.query) > 0
+        _close(predicted.reference, truth.reference)
+        and _close(predicted.query, truth.query, TOLERANCE * max(1.0, slowness))
+        and _same_stretch(predicted.query, truth.query)
     )
 
 
@@ -88,9 +102,7 @@ def _same_edit(predicted: EditOperation, truth: EditOperation) -> bool:
         return bool(predicted.reference and truth.reference and _close(predicted.reference, truth.reference))
     if predicted.query is None or truth.query is None:
         return predicted.query is truth.query
-    shared = _overlap(predicted.query, truth.query)
-    joint = max(predicted.query.end, truth.query.end) - min(predicted.query.start, truth.query.start)
-    return shared / joint >= EDIT_OVERLAP
+    return _same_stretch(predicted.query, truth.query)
 
 
 def _core(query: Interval) -> Interval:
@@ -126,7 +138,7 @@ def score_timeline(
     def absent(source_id: str | None) -> bool:
         return source_id is None or source_id in withheld
 
-    # Segments: correct source and source interval.
+    # Segments: correct source and source interval, for the right stretch of the montage.
     findable = [i for i, b in enumerate(truth.blocks) if not absent(b.source_id)]
     claimed = [b for b in prediction.blocks if b.source_id is not None]
     pairs = _pairs(claimed, [truth.blocks[i] for i in findable], _same_segment)
@@ -241,9 +253,12 @@ def _as_prediction(result: Timeline | Report | Prediction) -> Prediction:
     if isinstance(result, Prediction):
         return result
     if isinstance(result, Report):
+        state, reason = result.investigation.state, result.stop_reason or "no reason given"
+        if state not in ("complete", "partial"):  # its timeline, if any, is not a result
+            raise RuntimeError(f"the investigation is {state}, not finished: {reason}")
         if result.timeline is None:
-            raise RuntimeError(f"the pipeline returned no timeline: {result.stop_reason or 'no reason given'}")
-        return Prediction(result.timeline)
+            raise RuntimeError(f"the pipeline returned no timeline: {reason}")
+        return Prediction(result.timeline, partial=state == "partial")
     return Prediction(result)
 
 
@@ -269,7 +284,7 @@ def evaluate_split(
         raise ValueError(f"unknown split {split!r}")
     sources = local_sources(split, corpus_dir, manifest_path)
     listed = sum(e.split == split for e in (load_manifest(manifest_path) if manifest_path else load_manifest()))
-    indexed, withheld_runs = [], []
+    indexed, withheld_runs, partial_runs = [], [], 0
     treated = defaultdict(lambda: {"segments": 0, "found": 0})
     total = MONTAGES_PER_SOURCE * len(sources)
 
@@ -297,8 +312,9 @@ def evaluate_split(
             used = sorted({b.source_id for b in truth.blocks})
             withheld = random.Random(seed).choice(used)
             rest = {source_id: path for source_id, path in sources.items() if source_id != withheld}
-            partial = _as_prediction(predictor(submission, rest))
-            withheld_runs.append(score_timeline(partial.timeline, truth, withheld_sources={withheld}))
+            without = _as_prediction(predictor(submission, rest))
+            withheld_runs.append(score_timeline(without.timeline, truth, withheld_sources={withheld}))
+            partial_runs += full.partial + without.partial
         print(f"[{i + 1}/{total}] seed {seed}: segment F1 {score['segment_f1']:.2f}, "
               f"{withheld_runs[-1]['false_attributions']} of {withheld_runs[-1]['unknowable_segments']} "
               f"falsely attributed without {withheld}", file=sys.stderr, flush=True)  # fmt: skip
@@ -308,6 +324,7 @@ def evaluate_split(
         **aggregate_scores(indexed),
         "false_attribution_rate": attribution["false_attribution_rate"],
         "unknowable_segments": attribution["unknowable_segments"],
+        "partial_runs": partial_runs,
         "split": split,
         "sources_available": len(sources),
         "sources_listed": listed,
@@ -321,18 +338,25 @@ def pipeline(montage: Path, sources: dict[str, Path]) -> Timeline | Report | Pre
     """Origin itself: `origin.orchestrator.decompile(montage, sources)`, which must search only `sources`."""
     decompile = getattr(importlib.import_module("origin.orchestrator"), "decompile", None)
     if decompile is None:
-        raise SystemExit("cannot score: origin.orchestrator.decompile(montage, sources) does not exist yet")
+        raise RuntimeError("origin.orchestrator.decompile(montage, sources) does not exist yet")
     return decompile(montage, sources)
 
 
-def main() -> None:
+def main() -> int:
     parser = argparse.ArgumentParser(description="Score Origin on one split of the corpus.")
     parser.add_argument("--split", choices=SPLITS, required=True)
     parser.add_argument("--json", action="store_true", help="print the result as one line of JSON")
     args = parser.parse_args()
-    summary = evaluate_split(args.split, pipeline, corpus_dir=corpus_dir())
+    try:
+        summary = evaluate_split(args.split, pipeline, corpus_dir=corpus_dir())
+    except Exception as error:  # noqa: BLE001
+        # Still one JSON object, but with no number that could pass for a score.
+        traceback.print_exc()
+        summary = {"split": args.split, "n": 0, "segment_f1": None, "false_attribution_rate": None,
+                   "error": f"{type(error).__name__}: {error}"}  # fmt: skip
     print(json.dumps(summary, indent=None if args.json else 2), flush=True)
+    return 1 if "error" in summary else 0
 
 
 if __name__ == "__main__":
-    main()
+    sys.exit(main())

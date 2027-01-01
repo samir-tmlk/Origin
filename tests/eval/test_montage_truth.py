@@ -3,12 +3,14 @@ sound is noise, so a montage can be checked against the truth it claims."""
 
 import json
 import subprocess
+import time
 import wave
 from itertools import pairwise
 
 import numpy as np
 import pytest
 
+from eval import montage
 from eval.montage import FPS, HEIGHT, WIDTH, SourceInfo, _edits, _join, build_montage, random_recipe
 from origin.contracts import Block, EditKind, Interval
 
@@ -31,17 +33,17 @@ def noise(seed):
     return np.random.default_rng(seed).normal(0, 6000, SECONDS * RATE).clip(-30000, 30000).astype("<i2")
 
 
-def make_source(folder, name, kind, seed, sound=True):
-    """Frame n shows n in binary, as light and dark vertical bars."""
+def make_source(folder, name, kind, seed, sound=True, heard=(0, SECONDS)):
+    """Frame n shows n in binary, as light and dark vertical bars. The sound can start late or stop early."""
     numbers = np.arange(SECONDS * SOURCE_FPS)
     bits = (numbers[:, None] >> np.arange(BITS)) & 1
     frames = np.where(bits, 220, 30).astype(np.uint8).repeat(320 // BITS + 1, axis=1)[:, None, :320]
     wav = folder / f"{name}.wav"
     with wave.open(str(wav), "wb") as out:
         out.setparams((1, 2, RATE, 0, "NONE", "not compressed"))
-        out.writeframes(noise(seed).tobytes())
+        out.writeframes(noise(seed)[heard[0] * RATE : heard[1] * RATE].tobytes())
     path = folder / f"{name}.{kind}"
-    audio = ("-i", wav) if sound else ()
+    audio = ("-itsoffset", heard[0], "-i", wav) if sound else ()
     ffmpeg("-f", "rawvideo", "-pix_fmt", "gray", "-s", "320x180", "-r", SOURCE_FPS, "-i", "-", *audio,
            "-pix_fmt", "yuv420p", *(FORMATS[kind] if sound else ("-c:v", "libx264")), path,
            data=frames.repeat(180, axis=1).tobytes())  # fmt: skip
@@ -81,7 +83,11 @@ def sound_offset(heard, source):
 def numbered(tmp_path_factory):
     folder = tmp_path_factory.mktemp("numbered")
     paths = {kind: make_source(folder, kind, kind, seed) for seed, kind in enumerate(FORMATS)}
-    return {**paths, "silent": make_source(folder, "silent", "mp4", 9, sound=False)}
+    return {
+        **paths,
+        "silent": make_source(folder, "silent", "mp4", 9, sound=False),
+        "short": make_source(folder, "short", "mp4", 10, heard=(3, 7)),  # silent before 3 s and after 7 s
+    }
 
 
 @pytest.mark.parametrize("kind", FORMATS)
@@ -120,6 +126,74 @@ def test_a_silent_source_stays_silent_and_unattributed(numbered, tmp_path):
     block = made.timeline.blocks[0]
     assert block.source_id == "silent" and block.audio_source_id is None
     assert np.abs(read_sound(made.video_path)).max() < 10
+
+
+def test_sound_is_attributed_only_where_the_source_has_it(numbered, tmp_path):
+    def build(**clip):
+        return build_montage(numbered, tmp_path, recipe=[clip])
+
+    made = build(source_id="short", start=8, end=10)  # after the sound has ended
+    assert made.timeline.blocks[0].audio_source_id is None
+    assert np.abs(read_sound(made.video_path)).max() < 10
+
+    made = build(source_id="mp4", start=1, end=3, audio_source_id="short", audio_start=4)
+    assert made.timeline.blocks[0].audio_source_id == "short"
+    assert sound_offset(read_sound(made.video_path), noise(10)[3 * RATE :].astype(float)) == pytest.approx(1, abs=0.01)
+
+    for start in (0, 2, 6, 8):  # no sound, late start, early end, no sound
+        with pytest.raises(ValueError, match="does not have sound"):
+            build(source_id="mp4", start=1, end=3, audio_source_id="short", audio_start=start)
+    for start in (2, 6):
+        with pytest.raises(ValueError, match="only part"):
+            build(source_id="short", start=start, end=start + 2)
+
+
+def test_sound_that_does_not_decode_is_an_error_not_silence(numbered, tmp_path, monkeypatch):
+    run = montage._run
+    monkeypatch.setattr(montage, "_run", lambda args, timeout: b"" if "s16le" in args else run(args, timeout))
+    with pytest.raises(montage.MontageError, match="did not decode"):
+        build_montage(numbered, tmp_path, recipe=[{"source_id": "mp4", "start": 1, "end": 3}])
+
+
+def test_damaged_sound_in_the_middle_of_a_file_is_an_error(numbered, tmp_path):
+    packets = subprocess.check_output(
+        ["ffprobe", "-v", "error", "-select_streams", "a:0", "-show_entries", "packet=pts_time,pos,size",
+         "-of", "csv=p=0", str(numbered["mp4"])], text=True,
+    )  # fmt: skip
+    data = bytearray(numbered["mp4"].read_bytes())
+    for row in packets.split():
+        at, size, position = row.split(",")[:3]
+        if 3 < float(at) < 4:
+            data[int(position) : int(position) + int(size)] = b"\xff" * int(size)
+    damaged = tmp_path / "damaged.mp4"
+    damaged.write_bytes(data)
+    with pytest.raises(montage.MontageError):
+        build_montage({"a": damaged}, tmp_path / "out", recipe=[{"source_id": "a", "start": 2, "end": 5}])
+    build_montage({"a": damaged}, tmp_path / "out", recipe=[{"source_id": "a", "start": 7, "end": 8}])
+
+
+@pytest.mark.parametrize("stalls", ["pipe:1", "pipe:0"])  # the picture decoder, then the encoder
+def test_a_stalled_ffmpeg_is_stopped_at_the_deadline(numbered, tmp_path, monkeypatch, stalls):
+    start = subprocess.Popen
+
+    def popen(args, **kwargs):
+        stuck = stalls in args and ("rawvideo" in args)
+        return start(["sleep", "60"] if stuck else args, **kwargs)
+
+    monkeypatch.setattr(montage.subprocess, "Popen", popen)
+    monkeypatch.setattr(montage, "RENDER_TIMEOUT", (2, 0))
+    began = time.monotonic()
+    with pytest.raises(montage.MontageError, match="out of time"):
+        build_montage(numbered, tmp_path, recipe=[{"source_id": "mp4", "start": 1, "end": 5}])
+    assert time.monotonic() - began < 15
+
+
+def test_recipes_have_a_limited_length(numbered, tmp_path, monkeypatch):
+    monkeypatch.setattr(montage, "_render", lambda *_: pytest.fail("nothing may be rendered"))
+    clip = {"source_id": "mp4", "start": 0, "end": 12, "speed": 0.5}
+    for recipe in ([clip] * 30, [clip | {"end": 0.1}] * 101):  # 720 s, and too many clips
+        with pytest.raises(ValueError, match="limit|clips"):
+            build_montage(numbered, tmp_path, recipe=recipe)
 
 
 def test_bad_sound_swaps_and_unknown_options_are_refused(numbered, tmp_path):
@@ -175,7 +249,8 @@ def test_removed_material_is_only_what_the_montage_never_shows():
 
 
 def test_random_recipes_are_valid_varied_and_independent_of_source_order(tmp_path):
-    infos = {f"s{i}": SourceInfo(tmp_path, 20.0 + 30 * i, 0.0, i != 2, False) for i in range(6)}
+    infos = {f"s{i}": SourceInfo(tmp_path, 20.0 + 30 * i, 0.0, ((0.0, 20.0 + 30 * i),) if i != 2 else (), False)
+             for i in range(6)}  # fmt: skip
     seen = {"mirror": 0, "crop": 0, "overlay": 0, "speed": 0, "swap": 0, "jump": 0}
     for seed in range(200):
         clips = random_recipe(infos, seed)
@@ -189,6 +264,21 @@ def test_random_recipes_are_valid_varied_and_independent_of_source_order(tmp_pat
             if clip.audio_source_id:
                 seen["swap"] += 1
                 sound = infos[clip.audio_source_id]
-                assert sound.has_audio and clip.sound_start + clip.seconds <= sound.duration
+                assert sound.sound and clip.sound_start + clip.seconds <= sound.duration
         seen["jump"] += any(a.source_id == b.source_id for a, b in pairwise(clips))
     assert min(seen.values()) > 20, seen
+
+
+def test_random_recipes_never_use_sound_that_stops_part_way(tmp_path):
+    infos = {f"s{i}": SourceInfo(tmp_path, 60.0, 0.0, ((0.0, 25.0), (35.0, 60.0)), False) for i in range(4)}
+    own = swapped = silent = 0
+    for seed in range(100):
+        for clip in random_recipe(infos, seed):
+            if clip.audio_source_id:
+                swapped += 1
+                assert infos[clip.audio_source_id].sounds(clip.sound_start, clip.seconds) is True
+            else:
+                heard = infos[clip.source_id].sounds(clip.start, clip.seconds * clip.speed)
+                assert heard is not None
+                own, silent = own + heard, silent + (not heard)
+    assert own and swapped and silent

@@ -14,8 +14,12 @@ No benchmark number is recorded here. Results belong in `results.md` once they h
 (source id to file). It may return a `Timeline`, a `Report`, or an `eval.score.Prediction`, which also
 carries ranked candidates, model tokens and API calls. Whatever is not supplied is reported as `null`.
 It is called twice per montage with nearly the same sources, so keep their fingerprints between calls.
-Until the function exists the command exits with an error if there is footage to score.
-An exception, or a `Report` without a timeline, stops the run: a crash must not count as honest abstention.
+T05 builds it. Until then, and whenever a run breaks, the command still ends with one JSON object, but with an
+`error`, `n` 0 and `null` for both scores, and it exits with status 1.
+
+An exception, a `Report` whose investigation is not `complete` or `partial`, or one without a timeline stops the
+run: a crash must not count as honest abstention. `partial` reports are scored and counted in `partial_runs`, out
+of two runs per montage. Read a low false attribution rate with that number beside it.
 
 ## How a split is scored
 
@@ -42,11 +46,18 @@ starting with `truth-` mark generated truth, not findings.
 | `removed` | A span skipped between two successive uses of a source and shown nowhere in the montage. No `query` |
 
 Overlays and black bars have no `EditKind`, so they appear only in `segments_by_treatment`.
-A block whose sound is untouched names its own source as `audio_source_id`; a silent source leaves it empty.
+A block whose sound is untouched names its own source as `audio_source_id`. Where the source has no sound, the
+block is silent and the field is empty. A clip or a replacement whose sound starts late, stops early or has a gap
+is refused, because a block cannot describe it; seeded montages avoid such places. This goes by where the file has
+sound packets: a recorded silence counts as sound.
+
+A montage has at most 100 clips and 600 seconds. Rendering has one deadline, 120 s plus 10 s per second of montage.
 
 ## Scoring choices
 
-- A segment is found if the source is right and both ends of the source interval are within 0.5 s, one to one.
+- A segment is found if the source is right and both ends of the source interval are within 0.5 s, one to one. It
+  must also be claimed for the right stretch of the montage: both ends within 0.5 s (longer in slow motion, where
+  0.5 s of source lasts longer) and an overlap of at least half of their union.
 - `transformation_f1` pools crop, mirror, speed, replaced audio and reorder, as `docs/product.md` lists. Other
   edits are counted under `edits`. An edit matches if its kind and source agree and it overlaps the true
   stretch by at least half of their union; `removed` is matched on its source span instead.

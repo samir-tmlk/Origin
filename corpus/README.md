@@ -7,6 +7,10 @@ Wikimedia throttles bulk downloads: after roughly 200 MB it has asked for a 10 m
 as long as it is told, so a first download can take about half an hour. Run it again if it gives up; finished
 files are kept.
 
+It connects directly, without a proxy, and only to public addresses, also after redirects. The one exception is a
+manifest URL that spells out a loopback address and port, which the offline tests use. Names that resolve to
+loopback, and redirects to it from elsewhere, are refused.
+
 | Field | Meaning |
 |---|---|
 | `split` | `tune`, `gate` or `final`. No video is in two splits |

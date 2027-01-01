@@ -15,8 +15,13 @@ import math
 import random
 import subprocess
 import tempfile
+import threading
+import time
 import wave
+from collections.abc import Iterator
+from contextlib import contextmanager, suppress
 from dataclasses import dataclass
+from functools import lru_cache
 from itertools import pairwise
 from pathlib import Path
 
@@ -32,8 +37,15 @@ CROP = 0.8  # the centre 80% of each side is kept, then enlarged to fill the fra
 PREROLL = 1  # seconds decoded before a cut so the picture already on screen is known
 END_TOLERANCE = 0.1  # seconds by which a source's picture may stop short of its stated duration
 MIN_GAP = 0.1  # a smaller jump in source time is not reported as removed material
-TIMEOUT = 300
-INPUT = ("-protocol_whitelist", "file", "-format_whitelist", "mov,matroska,avi,mpegts,mpeg,flv,ogg,asf")
+MAX_CLIPS = 100
+MAX_SECONDS = 600  # length of a montage
+MAX_SOURCE_BYTES = 5 * 10**9
+PROBE_TIMEOUT = 60
+RENDER_TIMEOUT = (120, 10)  # seconds for a whole montage: a fixed part, and per second of its length
+INPUT = (
+    "-protocol_whitelist", "file", "-format_whitelist", "mov,matroska,avi,mpegts,mpeg,flv,ogg,asf",
+    "-max_pixels", str(8192 * 4320),
+)  # fmt: skip
 CAPTION = (
     "drawbox=x=0:y=ih*0.80:w=iw:h=ih*0.14:color=black@0.65:t=fill,"
     "drawbox=x=iw*0.05:y=ih*0.84:w=iw*0.55:h=ih*0.02:color=white:t=fill,"
@@ -43,7 +55,7 @@ CAPTION = (
 
 
 class MontageError(RuntimeError):
-    """FFmpeg could not read a source or write the montage."""
+    """FFmpeg could not read a source or write the montage, or took too long."""
 
 
 class Clip(BaseModel):
@@ -88,8 +100,16 @@ class SourceInfo:
     path: Path
     duration: float
     clock: float  # the file's first timestamp; all times count from it
-    has_audio: bool
+    sound: tuple[tuple[float, float], ...]  # the stretches that have sound; a file can lose it part way
     letterboxed: bool  # its shape differs from the montage, so it gets black bars
+
+    def sounds(self, start: float, seconds: float) -> bool | None:
+        """Is there sound all through this stretch? None if only for part of it."""
+        heard = sum(max(0.0, min(b, start + seconds) - max(a, start)) for a, b in self.sound)
+        slack = min(END_TOLERANCE, seconds / 4)
+        if heard >= seconds - slack:
+            return True
+        return None if heard > slack else False
 
 
 @dataclass(frozen=True)
@@ -146,27 +166,45 @@ def random_recipe(infos: dict[str, SourceInfo], seed: int) -> list[Clip]:
             seconds = Clip(**clip).seconds
             voices = [
                 s for s, (low, high) in usable.items()
-                if s != clip["source_id"] and infos[s].has_audio and high - low > seconds
+                if s != clip["source_id"] and infos[s].sound and high - low > seconds
             ]  # fmt: skip
             if voices:
                 voice = rng.choice(voices)
                 low, high = usable[voice]
-                clip["audio_source_id"] = voice
-                clip["audio_start"] = round(rng.uniform(low, high - seconds), 3)
-    return [Clip(**clip) for clip in clips]
+                start = round(rng.uniform(low, high - seconds), 3)
+                if infos[voice].sounds(start, seconds):
+                    clip |= {"audio_source_id": voice, "audio_start": start}
+    chosen = [c for c in (Clip(**clip) for clip in clips) if _own_sound(c, infos) is not None]
+    if not chosen:
+        raise ValueError("every clip chosen loses its sound part way")
+    return chosen
+
+
+def _own_sound(clip: Clip, infos: dict[str, SourceInfo]) -> bool | None:
+    """Does the clip's own source have sound all through it? None if only for part. Unused sound is fine."""
+    if clip.audio_source_id is not None:
+        return False
+    return infos[clip.source_id].sounds(clip.start, clip.seconds * clip.speed)
 
 
 def _check(clips: list[Clip], infos: dict[str, SourceInfo]) -> None:
+    if (length := sum(c.seconds for c in clips)) > MAX_SECONDS:
+        raise ValueError(f"the montage would last {length:.0f} s; the limit is {MAX_SECONDS} s")
     for clip in clips:
         duration = infos[clip.source_id].duration
         if clip.end > duration + END_TOLERANCE:
             raise ValueError(f"{clip.source_id} is {duration:.2f} s long; the clip ends at {clip.end:.2f} s")
         if clip.audio_source_id is not None:
-            sound = infos[clip.audio_source_id]
-            if not sound.has_audio:
-                raise ValueError(f"{clip.audio_source_id} has no sound")
-            if clip.sound_start + clip.seconds > sound.duration + END_TOLERANCE:
-                raise ValueError(f"replacement sound runs past the end of {clip.audio_source_id}")
+            if not infos[clip.audio_source_id].sounds(clip.sound_start, clip.seconds):
+                raise ValueError(
+                    f"{clip.audio_source_id} does not have sound for all of the {clip.seconds:.2f} s "
+                    f"from {clip.sound_start:.2f} s"
+                )
+        elif _own_sound(clip, infos) is None:
+            raise ValueError(
+                f"{clip.source_id} has sound for only part of {clip.start:.2f} to {clip.end:.2f} s, "
+                "so the truth about that clip's sound cannot be written down"
+            )
 
 
 def _join(clips: list[Clip]) -> list[Clip]:
@@ -197,11 +235,11 @@ def _blocks(clips: list[Clip], infos: dict[str, SourceInfo]) -> list[Block]:
     blocks, frame = [], 0
     for i, clip in enumerate(clips):
         reference = _interval(clip.start, clip.start + clip.seconds * clip.speed)
-        sound_id, sound = None, None  # a silent source leaves the sound unattributed
+        sound_id, sound = None, None  # where the source is silent, the sound stays unattributed
         if clip.audio_source_id is not None:
             sound_id = clip.audio_source_id
             sound = _interval(clip.sound_start, clip.sound_start + clip.seconds)
-        elif infos[clip.source_id].has_audio:
+        elif _own_sound(clip, infos):
             sound_id, sound = clip.source_id, reference
         blocks.append(
             Block(
@@ -279,21 +317,64 @@ def _treatments(clip: Clip, info: SourceInfo) -> list[str]:
 # FFmpeg
 
 
-def _run(args: list[str], data: bytes | None = None) -> bytes:
-    stdin = {"stdin": subprocess.DEVNULL} if data is None else {"input": data}
-    done = subprocess.run(args, capture_output=True, timeout=TIMEOUT, check=False, **stdin)
+def _run(args: list[str], timeout: float) -> bytes:
+    try:
+        done = subprocess.run(
+            args, stdin=subprocess.DEVNULL, capture_output=True, timeout=max(timeout, 0), check=False
+        )
+    except subprocess.TimeoutExpired:
+        raise MontageError(f"{args[0]} was stopped: out of time") from None
     if done.returncode:
         raise MontageError(f"{args[0]} failed: {done.stderr.decode(errors='replace').strip()[-600:]}")
     return done.stdout
+
+
+@contextmanager
+def _stopped_at(deadline: float, process: subprocess.Popen) -> Iterator[threading.Event]:
+    """Kill the process at the deadline, which also ends any read or write that is waiting for it.
+
+    The event says whether that happened. The process never outlives the block.
+    """
+    late = threading.Event()
+    timer = threading.Timer(max(0.0, deadline - time.monotonic()), lambda: (late.set(), process.kill()))
+    timer.start()
+    try:
+        yield late
+    finally:
+        timer.cancel()
+        process.kill()  # does nothing if it has already been waited for
+        process.wait()
+
+
+@lru_cache(maxsize=256)
+def _sound_stretches(path: Path, clock: float, size: int, modified: int) -> tuple[tuple[float, float], ...]:
+    """Where the first sound stream has packets. Size and time of change only keep the cache honest."""
+    rows = _run(["ffprobe", "-v", "error", *INPUT, "-select_streams", "a:0", "-show_entries",
+                 "packet=pts_time,duration_time", "-of", "compact=p=0:nk=1", f"file:{path}"], PROBE_TIMEOUT)
+    stretches: list[list[float]] = []
+    for row in rows.decode().split():
+        start, seconds = (None if value == "N/A" else float(value) for value in row.split("|")[:2])
+        if start is None:
+            continue
+        start, end = start - clock, start - clock + (seconds or 0.0)
+        if stretches and start <= stretches[-1][1] + 0.02:  # timestamps are rounded in some containers
+            stretches[-1][1] = max(stretches[-1][1], end)
+        else:
+            stretches.append([start, end])
+    return tuple((a, b) for a, b in stretches)
 
 
 def probe(path: Path) -> SourceInfo:
     path = Path(path).resolve()
     if not path.is_file():
         raise FileNotFoundError(path)
+    stat = path.stat()
+    if stat.st_size > MAX_SOURCE_BYTES:
+        raise ValueError(f"{path.name} has {stat.st_size} bytes; the limit is {MAX_SOURCE_BYTES}")
     info = json.loads(
-        _run(["ffprobe", "-v", "error", *INPUT, "-show_format", "-show_streams", "-of", "json", f"file:{path}"])
-    )
+        _run(["ffprobe", "-v", "error", *INPUT, "-show_format", "-show_streams", "-of", "json",
+              f"file:{path}"], PROBE_TIMEOUT)
+    )  # fmt: skip
     streams, container = info.get("streams", []), info.get("format", {})
     video = next(
         (s for s in streams
@@ -305,11 +386,13 @@ def probe(path: Path) -> SourceInfo:
     num, _, den = video.get("sample_aspect_ratio", "1:1").partition(":")
     pixel = int(num) / int(den) if int(num or 0) and int(den or 0) else 1.0
     shape = video["width"] * pixel / video["height"]
+    clock = float(container.get("start_time") or 0)
+    has_sound = any(s.get("codec_type") == "audio" for s in streams)
     return SourceInfo(
         path=path,
         duration=float(container["duration"]),
-        clock=float(container.get("start_time") or 0),
-        has_audio=any(s.get("codec_type") == "audio" for s in streams),
+        clock=clock,
+        sound=_sound_stretches(path, clock, stat.st_size, stat.st_mtime_ns) if has_sound else (),
         letterboxed=abs(shape / (WIDTH / HEIGHT) - 1) > 0.02,
     )
 
@@ -324,8 +407,8 @@ def _lead(start: float) -> int:
     return max(0, math.floor(start) - PREROLL)
 
 
-def _sound(info: SourceInfo | None, start: float, clip: Clip, speed: float) -> bytes:
-    """Exactly `clip.frames` of stereo 16-bit sound, silent where the source has none."""
+def _sound(info: SourceInfo | None, start: float, clip: Clip, speed: float, deadline: float) -> bytes:
+    """Exactly `clip.frames` of stereo 16-bit sound. Without a source, silence."""
     wanted = clip.frames * SAMPLES_PER_FRAME * 4
     if info is None:
         return bytes(wanted)
@@ -340,8 +423,13 @@ def _sound(info: SourceInfo | None, start: float, clip: Clip, speed: float) -> b
     ]
     if speed != 1:
         filters.append(f"atempo={speed!r}")
-    data = _run([*_decode_args(info, lead), "-map", "0:a:0", "-af", ",".join(filters),
-                 "-ar", str(RATE), "-ac", "2", "-f", "s16le", "pipe:1"])  # fmt: skip
+    # -xerror: otherwise FFmpeg skips sound it cannot decode, and the filter above fills the hole with silence.
+    data = _run([*_decode_args(info, lead), "-xerror", "-map", "0:a:0", "-af", ",".join(filters),
+                 "-ar", str(RATE), "-ac", "2", "-f", "s16le", "pipe:1"],
+                deadline - time.monotonic())  # fmt: skip
+    missing = (wanted - len(data)) / (RATE * 4)
+    if missing > min(END_TOLERANCE, clip.seconds / 4):
+        raise MontageError(f"{info.path.name}: {missing:.2f} s of sound from {start:.2f} s did not decode")
     return data[:wanted].ljust(wanted, b"\0")
 
 
@@ -369,7 +457,7 @@ def _picture_args(info: SourceInfo, clip: Clip) -> list[str]:
             "-f", "rawvideo", "pipe:1"]  # fmt: skip
 
 
-def _copy_picture(info: SourceInfo, clip: Clip, sink) -> None:
+def _copy_picture(info: SourceInfo, clip: Clip, sink, deadline: float) -> None:
     """Stream exactly `clip.frames` raw frames into the encoder."""
     size = WIDTH * HEIGHT * 3 // 2
     count, frame = 0, b""
@@ -377,15 +465,13 @@ def _copy_picture(info: SourceInfo, clip: Clip, sink) -> None:
         decoder = subprocess.Popen(
             _picture_args(info, clip), stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=errors
         )
-        try:
+        with _stopped_at(deadline, decoder) as late, decoder.stdout:
             while len(data := decoder.stdout.read(size)) == size:
                 count, frame = count + 1, data
                 sink.write(data)
-        finally:
-            decoder.stdout.close()
-            if decoder.poll() is None and count < clip.frames:
-                decoder.terminate()
-            code = decoder.wait(timeout=TIMEOUT)
+            code = decoder.wait()
+        if late.is_set():
+            raise MontageError(f"{clip.source_id}: decoding was stopped: out of time")
         errors.seek(0)
         detail = errors.read().decode(errors="replace").strip()[-600:]
     missing = clip.frames - count
@@ -397,16 +483,18 @@ def _copy_picture(info: SourceInfo, clip: Clip, sink) -> None:
 
 
 def _render(clips: list[Clip], infos: dict[str, SourceInfo], target: Path) -> None:
+    fixed, per_second = RENDER_TIMEOUT
+    deadline = time.monotonic() + fixed + per_second * sum(c.seconds for c in clips)
     with tempfile.TemporaryDirectory() as folder, tempfile.TemporaryFile() as errors:
         sound = Path(folder) / "sound.wav"
         with wave.open(str(sound), "wb") as out:
             out.setparams((2, 2, RATE, 0, "NONE", "not compressed"))
             for clip in clips:
                 if clip.audio_source_id is not None:
-                    data = _sound(infos[clip.audio_source_id], clip.sound_start, clip, 1.0)
+                    data = _sound(infos[clip.audio_source_id], clip.sound_start, clip, 1.0, deadline)
                 else:
-                    own = infos[clip.source_id]
-                    data = _sound(own if own.has_audio else None, clip.start, clip, clip.speed)
+                    own = infos[clip.source_id] if _own_sound(clip, infos) else None
+                    data = _sound(own, clip.start, clip, clip.speed, deadline)
                 out.writeframes(data)
         encoder = subprocess.Popen(
             ["ffmpeg", "-nostdin", "-y", "-v", "error",
@@ -418,17 +506,19 @@ def _render(clips: list[Clip], infos: dict[str, SourceInfo], target: Path) -> No
              "-movflags", "+faststart", f"file:{target}"],
             stdin=subprocess.PIPE, stderr=errors,
         )  # fmt: skip
-        try:
-            for clip in clips:
-                _copy_picture(infos[clip.source_id], clip, encoder.stdin)
-            encoder.stdin.close()
-            code = encoder.wait(timeout=TIMEOUT)
-        except BrokenPipeError:
-            code = encoder.wait(timeout=TIMEOUT) or 1
-        finally:
-            if encoder.poll() is None:
-                encoder.kill()
-                encoder.wait()
+        with _stopped_at(deadline, encoder) as late:
+            try:
+                for clip in clips:
+                    _copy_picture(infos[clip.source_id], clip, encoder.stdin, deadline)
+                encoder.stdin.close()
+                code = encoder.wait()
+            except BrokenPipeError:
+                code = encoder.wait() or 1
+            finally:
+                with suppress(BrokenPipeError):
+                    encoder.stdin.close()
+        if late.is_set():
+            raise MontageError("encoding was stopped: out of time")
         if code:
             errors.seek(0)
             raise MontageError(f"encoding failed: {errors.read().decode(errors='replace').strip()[-600:]}")
@@ -445,9 +535,9 @@ def build_montage(
     if (seed is None) == (recipe is None):
         raise ValueError("give either a seed or a recipe")
     if recipe is not None:
+        if not 0 < len(recipe) <= MAX_CLIPS:
+            raise ValueError(f"a recipe has 1 to {MAX_CLIPS} clips, not {len(recipe)}")
         clips = [Clip.model_validate(item) for item in recipe]
-        if not clips:
-            raise ValueError("the recipe is empty")
         used = {c.source_id for c in clips} | {c.audio_source_id for c in clips if c.audio_source_id}
         if unknown := sorted(used - set(sources)):
             raise ValueError(f"unknown sources: {unknown}")
@@ -455,8 +545,8 @@ def build_montage(
     else:
         infos = {source_id: probe(path) for source_id, path in sorted(sources.items())}
         clips = random_recipe(infos, seed)
-    _check(clips, infos)
     clips = _join(clips)
+    _check(clips, infos)
 
     output_dir = Path(output_dir)
     output_dir.mkdir(parents=True, exist_ok=True)

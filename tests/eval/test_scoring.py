@@ -53,6 +53,37 @@ def edit(kind, query=None, source="a", reference=None):
     )
 
 
+def test_a_segment_must_be_claimed_for_the_stretch_that_shows_it():
+    truth = timeline(block(0, 10, "a"))
+
+    def found(start, end):
+        """The right source interval, but attributed only between these montage times."""
+        claim = Block(query=Interval(start=start, end=end), source_id="a",
+                      reference=Interval(start=0, end=10), correspondence_ids=["c"])  # fmt: skip
+        rest = [block(a, b) for a, b in ((0, start), (end, 10)) if b > a]
+        blocks = sorted([claim, *rest], key=lambda b: b.query.start)
+        return score.score_timeline(timeline(*blocks), truth)["segment_f1"]
+
+    assert found(0, 0.08) == found(5, 5.08) == found(0, 5) == found(0, 9.4) == 0
+    assert found(0, 9.6) == found(0.4, 9.7) == 1
+
+    # Half a second is no excuse when the segment itself is that short.
+    short = timeline(block(0, 0.5, "a"), block(0.5, 5))
+    sliver = timeline(block(0, 0.1, "a"), block(0.1, 5))
+    assert score.score_timeline(sliver, short)["segment_f1"] == 0
+
+
+def test_the_montage_tolerance_grows_with_slow_motion():
+    def slow(cut, end):
+        span = Interval(start=0, end=end)
+        first = Block(query=Interval(start=0, end=cut), source_id="a", reference=span, correspondence_ids=["c"])
+        return timeline(first, block(cut, 20))
+
+    truth = slow(10, 5)  # half speed: 0.4 s of source is 0.8 s of montage
+    assert score.score_timeline(slow(9.2, 4.6), truth)["segment_f1"] == 1
+    assert score.score_timeline(slow(8.8, 4.6), truth)["segment_f1"] == 0
+
+
 def test_a_late_cut_next_to_a_withheld_segment_is_not_a_false_attribution():
     truth = timeline(block(0, 5, "a"), block(5, 10, "b"), block(10, 15, "c"))
     slop = timeline(block(0, 5.4, "a"), block(5.4, 9.6), block(9.6, 15, "c"))
@@ -111,12 +142,21 @@ def test_candidates_are_looked_up_by_time():
     assert score._candidates(found, truth) == [["x", "a"], ["b"]]
 
 
-def test_a_report_without_a_timeline_is_an_error_not_an_abstention():
-    now = datetime.now(UTC)
+def report(state, made=None):
     asset = MediaAsset(id="s", path="s.mp4", duration=1, sha256="0")
-    failed = Report(investigation=Investigation(id="i", submission=asset, state="failed", created_at=now))
-    with pytest.raises(RuntimeError):
-        score._as_prediction(failed)
+    run = Investigation(id="i", submission=asset, state=state, created_at=datetime.now(UTC))
+    return Report(investigation=run, timeline=made)
+
+
+def test_a_run_that_did_not_finish_is_an_error_not_an_abstention():
+    nothing_found = timeline(block(0, 1))
+    for state in ("failed", "running", "queued"):
+        with pytest.raises(RuntimeError, match=state):
+            score._as_prediction(report(state, nothing_found))
+    for state in ("complete", "partial"):
+        with pytest.raises(RuntimeError, match="no timeline"):
+            score._as_prediction(report(state))
+        assert score._as_prediction(report(state, nothing_found)).partial == (state == "partial")
 
 
 def test_evaluation_scores_a_perfect_predictor_perfectly_and_lets_crashes_out(tmp_path, monkeypatch):
@@ -162,13 +202,36 @@ def test_evaluation_scores_a_perfect_predictor_perfectly_and_lets_crashes_out(tm
     with pytest.raises(OSError):
         score.evaluate_split("tune", broken, corpus_dir=tmp_path)
 
+    monkeypatch.setattr(score, "MONTAGES_PER_SOURCE", 1)
+    cut_short = score.evaluate_split(
+        "tune", lambda montage, indexed: report("partial", perfect(montage, indexed).model_copy(
+            update={"edits": []})), corpus_dir=tmp_path)  # fmt: skip
+    assert cut_short["n"] == 3 and cut_short["partial_runs"] == 6
 
-def test_the_command_fails_loudly_when_there_is_no_pipeline_to_score(tmp_path, monkeypatch):
+
+def test_without_a_pipeline_the_command_prints_an_error_object_and_no_score(tmp_path, monkeypatch, capsys):
     import origin.orchestrator
 
+    def one_montage(split, predictor, **_):
+        return predictor(tmp_path / "montage.mp4", {})
+
     monkeypatch.delattr(origin.orchestrator, "decompile", raising=False)
-    with pytest.raises(SystemExit, match="does not exist"):
-        score.pipeline(tmp_path / "montage.mp4", {})
+    monkeypatch.setattr(score, "evaluate_split", one_montage)
+    monkeypatch.setattr(sys, "argv", ["score", "--split", "tune", "--json"])
+    assert score.main() == 1
+    result = json.loads(capsys.readouterr().out.splitlines()[-1])
+    assert "does not exist" in result["error"] and result["n"] == 0
+    assert result["segment_f1"] is None and result["false_attribution_rate"] is None
+
+
+def test_the_command_scores_whatever_the_orchestrator_provides(tmp_path, monkeypatch):
+    import origin.orchestrator
+
+    def decompile(montage, sources):
+        return montage, sources
+
+    monkeypatch.setattr(origin.orchestrator, "decompile", decompile, raising=False)
+    assert score.pipeline(tmp_path, {"a": tmp_path}) == (tmp_path, {"a": tmp_path})
 
 
 def test_the_command_rejects_damaged_sources(tmp_path):

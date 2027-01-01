@@ -5,20 +5,27 @@
 Safe to re-run: files whose checksum is already right are left alone, anything else is fetched again.
 A file only appears under its final name once its size and SHA-256 match the manifest. Exits non-zero
 if any source could not be fetched. Standard library only.
+
+Connects directly, never through a proxy, and only to public addresses, also after a redirect. The one
+exception is a manifest URL that itself spells out a loopback address, such as http://127.0.0.1:8000/a.mp4.
 """
 
 import argparse
 import hashlib
+import http.client
+import ipaddress
 import json
 import os
 import re
+import socket
+import ssl
 import sys
 import time
 import urllib.error
 import urllib.request
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass
-from http.client import HTTPException
+from functools import partial
 from pathlib import Path, PurePosixPath
 from urllib.parse import unquote, urlsplit
 
@@ -31,6 +38,7 @@ ATTEMPTS = 8
 MAX_WAIT = 900  # seconds; Wikimedia throttles bulk downloads and asks for waits of up to 10 minutes
 TIMEOUT = 60  # seconds without any data
 CHUNK = 1 << 16
+NAT64 = ipaddress.ip_network("64:ff9b::/96")
 
 
 class FetchError(Exception):
@@ -99,12 +107,94 @@ def local_sources(split: str, folder: Path, manifest: Path | None = None) -> dic
     return found
 
 
+def _is_public(address: str) -> bool:
+    ip = ipaddress.ip_address(address.partition("%")[0])
+    if ip.version == 6 and ip in NAT64:
+        ip = ipaddress.IPv4Address(int(ip) & 0xFFFFFFFF)  # the address the packets really go to
+    return ip.is_global and not ip.is_multicast
+
+
+def _named_loopback(url: str) -> tuple[str, int] | None:
+    """Host and port, if the URL spells out a loopback address. A name that resolves to one does not count."""
+    parts = urlsplit(url)
+    try:
+        if not ipaddress.ip_address(parts.hostname or "").is_loopback:
+            return None
+    except ValueError:
+        return None
+    return parts.hostname, parts.port or (443 if parts.scheme == "https" else 80)
+
+
+def _connect(host: str, port: int, timeout: float, loopback: tuple[str, int] | None) -> socket.socket:
+    """Resolve once, check every address, and connect to a checked one, so DNS cannot change in between."""
+    addresses = list(dict.fromkeys(i[4][0] for i in socket.getaddrinfo(host, port, type=socket.SOCK_STREAM)))
+    if (host, port) != loopback and (refused := [a for a in addresses if not _is_public(a)]):
+        raise FetchError(f"refused: {host} is at {refused[0]}, which is not a public address")
+    problem: OSError = OSError(f"{host} has no address")
+    for address in addresses:
+        try:
+            return socket.create_connection((address, port), timeout)
+        except OSError as error:
+            problem = error
+    raise problem
+
+
+class _Plain(http.client.HTTPConnection):
+    def __init__(self, *args, loopback=None, **kwargs):
+        super().__init__(*args, **kwargs)
+        self.loopback = loopback
+
+    def connect(self) -> None:
+        self.sock = _connect(self.host, self.port, self.timeout, self.loopback)
+
+
+class _Secure(_Plain):
+    default_port = http.client.HTTPS_PORT
+
+    def connect(self) -> None:
+        super().connect()
+        self.sock = ssl.create_default_context().wrap_socket(self.sock, server_hostname=self.host)
+
+
+class _Web(urllib.request.AbstractHTTPHandler):
+    """Sends every request, the first and each redirect, through `_connect`."""
+
+    def __init__(self, loopback: tuple[str, int] | None):
+        super().__init__()
+        self.loopback = loopback
+
+    def http_open(self, request):
+        return self.do_open(partial(_Plain, loopback=self.loopback), request)
+
+    def https_open(self, request):
+        return self.do_open(partial(_Secure, loopback=self.loopback), request)
+
+    http_request = https_request = urllib.request.AbstractHTTPHandler.do_request_
+
+
+class _Redirects(urllib.request.HTTPRedirectHandler):
+    def redirect_request(self, req, fp, code, msg, headers, newurl):
+        if urlsplit(newurl).scheme not in ("http", "https"):
+            raise FetchError(f"refused: redirected to {newurl[:200]!r}")
+        return super().redirect_request(req, fp, code, msg, headers, newurl)
+
+
+def _open(url: str):
+    # Built by hand: urllib's default opener also follows proxies and opens file, ftp and data URLs.
+    opener = urllib.request.OpenerDirector()
+    for handler in (
+        _Web(_named_loopback(url)), _Redirects(), urllib.request.HTTPErrorProcessor(),
+        urllib.request.HTTPDefaultErrorHandler(),
+    ):  # fmt: skip
+        opener.add_handler(handler)
+    return opener.open(urllib.request.Request(url, headers={"User-Agent": USER_AGENT}), timeout=TIMEOUT)
+
+
 def _download(entry: Entry, target: Path) -> None:
     """One attempt. Reads at most the declared size, so a lying server cannot fill the disk."""
-    request = urllib.request.Request(entry.url, headers={"User-Agent": USER_AGENT})
     part = target.with_name(target.name + ".part")
     try:
-        with urllib.request.urlopen(request, timeout=TIMEOUT) as response:
+        with _open(entry.url) as response:
             advertised = response.headers.get("Content-Length")
             if advertised is not None and int(advertised) != entry.size_bytes:
                 raise FetchError(f"server offers {advertised} bytes, manifest says {entry.size_bytes}")
@@ -137,7 +227,7 @@ def fetch(entry: Entry, target: Path) -> None:
             retry_after = error.headers.get("Retry-After", "")
             wait = max(wait, min(float(retry_after), MAX_WAIT)) if retry_after.isdigit() else wait
             reason = f"HTTP {error.code}"
-        except (OSError, HTTPException) as error:  # OSError covers URLError, timeouts and resets
+        except (OSError, http.client.HTTPException) as error:  # OSError covers URLError, timeouts and resets
             reason = str(error)
         if attempt < ATTEMPTS:
             print(f"  {entry.id}: {reason}; retrying in {wait:.0f} s", flush=True)
