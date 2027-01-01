@@ -13,7 +13,7 @@ import pytest
 
 from ops.conductor import gates, improve
 from ops.conductor.agents import Reply, command
-from ops.conductor.loop import Conductor, parse
+from ops.conductor.loop import Conductor, parse, runner_lock
 
 CONFIG = {
     "run": {"concurrency": 1, "max_attempts": 2, "call_timeout_min": 1},
@@ -329,6 +329,15 @@ def test_endless_objections_are_settled_by_an_arbiter(repo):
     c = conduct(repo, script)
     assert c.of("T1")["phase"] == "merged" and c.of("T1")["reviews"] == 3
     assert "one more thing" in (c.state_dir / "followups.md").read_text()
+
+
+def test_only_one_runner_at_a_time(tmp_path):
+    first = runner_lock(tmp_path)
+    assert first and runner_lock(tmp_path) is None
+    first.close()
+    again = runner_lock(tmp_path)
+    assert again
+    again.close()
 
 
 def test_parse_takes_the_last_block_and_rejects_prose():

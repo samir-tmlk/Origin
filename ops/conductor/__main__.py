@@ -1,4 +1,4 @@
-"""Usage: python -m ops.conductor [doctor | run [T01 T02 ...] | status | retry T01]"""
+"""Usage: python -m ops.conductor [doctor | run [T01 T02 ...] | stop | status | retry T01]"""
 
 import os
 import shutil
@@ -7,7 +7,7 @@ import sys
 from pathlib import Path
 
 from . import agents
-from .loop import Conductor
+from .loop import Conductor, runner_lock
 
 ROOT = Path(__file__).resolve().parents[2]
 
@@ -47,11 +47,28 @@ def doctor(conductor):
 
 def main():
     action, args = (sys.argv[1] if len(sys.argv) > 1 else "status"), sys.argv[2:]
+    state_dir = ROOT / "ops" / "run"
+    if action == "status":  # read only: safe while the build runs
+        status = state_dir / "STATUS.md"
+        print(status.read_text() if status.exists() else "The build has not started.")
+        return
+    lock = runner_lock(state_dir) if action in ("run", "stop", "retry") else None
+    if action == "stop":
+        if lock:
+            print("The build is not running.")
+        else:
+            os.killpg(int((state_dir / "runner.lock").read_text()), signal.SIGTERM)
+            print("Stopped. ./start.sh resumes it.")
+        return
+    if action in ("run", "retry") and not lock:
+        sys.exit("The build is already running. See ops/run/STATUS.md, or stop it first.")
+    if action == "run":
+        lock.seek(0)
+        lock.truncate()
+        lock.write(str(os.getpgrp()))
+        lock.flush()
     conductor = Conductor(ROOT)
-    if action == "status":
-        conductor.save()
-        print((conductor.state_dir / "STATUS.md").read_text())
-    elif action == "doctor":
+    if action == "doctor":
         doctor(conductor)
     elif action == "retry":
         for task_id in args:

@@ -1,5 +1,6 @@
 """Task pipeline: tests first, build, gates, blind review, arbitration, merge. Resumable at every phase."""
 
+import fcntl
 import json
 import os
 import re
@@ -29,6 +30,18 @@ def parse(text):
     except json.JSONDecodeError:
         return None
     return value if isinstance(value, dict) else None
+
+
+def runner_lock(state_dir: Path):
+    """The open lock file if no runner holds it, else None. The lock ends with the process."""
+    state_dir.mkdir(parents=True, exist_ok=True)
+    handle = (state_dir / "runner.lock").open("a+")
+    try:
+        fcntl.flock(handle, fcntl.LOCK_EX | fcntl.LOCK_NB)
+    except BlockingIOError:
+        handle.close()
+        return None
+    return handle
 
 
 class Conductor:
