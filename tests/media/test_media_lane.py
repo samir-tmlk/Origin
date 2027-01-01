@@ -1,5 +1,6 @@
 """Lane tests for origin.media. Every clip is generated here with FFmpeg (synthetic fixtures)."""
 
+import struct
 import subprocess
 from pathlib import Path
 
@@ -116,3 +117,92 @@ def test_stream_times_out_and_stops_the_process():
             "-pix_fmt", "gray", "-f", "rawvideo", "pipe:1"]  # fmt: skip
     with pytest.raises(TimeoutError):
         list(stream(args, 256, timeout=0.5))
+
+
+def damage(path: Path) -> None:
+    """Overwrite a stretch of media data, leaving the container's index and the first frames intact."""
+    data = bytearray(path.read_bytes())
+    start = len(data) * 6 // 10
+    data[start : start + 400] = b"\xff" * 400
+    path.write_bytes(data)
+
+
+def test_header_understating_the_duration_is_overruled_by_the_packets(tmp_path):
+    clip = ffmpeg(tmp_path / "short.mkv", *lavfi("color=red:s=64x64:r=25:d=3"), "-c:v", "mpeg4")
+    data = bytearray(clip.read_bytes())
+    at = data.index(b"\x44\x89\x88") + 3  # Matroska Duration, a double in milliseconds
+    data[at : at + 8] = struct.pack(">d", 2000.0)
+    clip.write_bytes(data)
+    assert Media().ingest(clip).duration == pytest.approx(3, abs=0.1)
+    with pytest.raises(MediaError, match="limit"):
+        Media(max_duration=2.5).ingest(clip)
+
+
+def test_damage_after_the_first_frame_is_refused(tmp_path):
+    clip = ffmpeg(
+        tmp_path / "damaged.mov",
+        *lavfi("testsrc2=s=160x120:r=10:d=3"), "-c:v", "png", "-movflags", "+faststart",
+    )  # fmt: skip
+    media = Media()
+    asset = media.ingest(clip)
+    damage(clip)
+    with pytest.raises(MediaError):
+        media.ingest(clip)
+    with pytest.raises(MediaError):
+        list(media.frames(asset))
+
+
+def test_damaged_audio_is_not_returned_as_partial_samples(tmp_path):
+    clip = ffmpeg(
+        tmp_path / "damaged.mkv",
+        *lavfi("color=blue:s=16x16:r=1:d=3"), *lavfi("anoisesrc=d=3:r=16000:seed=1"),
+        "-c:v", "mpeg4", "-c:a", "flac",
+    )  # fmt: skip
+    media = Media()
+    asset = media.ingest(clip)
+    damage(clip)
+    with pytest.raises(MediaError):
+        media.audio(asset)
+
+
+def test_no_frames_are_reported_before_the_picture_starts(tmp_path):
+    clip = ffmpeg(
+        tmp_path / "late-video.mkv",
+        "-itsoffset", "1", *lavfi("color=white:s=64x64:r=25:d=2"),
+        *lavfi("sine=duration=3"), "-c:v", "mpeg4", "-c:a", "pcm_s16le",
+    )  # fmt: skip
+    media = Media()
+    asset = media.ingest(clip)
+    assert [time for time, _ in media.frames(asset, fps=2)] == [1.0, 1.5, 2.0, 2.5]
+    (shot,) = media.shots(asset)
+    assert (shot.interval.start, shot.interval.end) == (0, asset.duration)
+
+
+@pytest.mark.parametrize(
+    ("name", "codecs"),
+    [
+        ("a.mp4", ["-c:v", "libx264", "-c:a", "aac"]),
+        ("a.mov", ["-c:v", "libx264", "-c:a", "aac"]),
+        ("a.mkv", ["-c:v", "libx264", "-c:a", "libopus"]),
+        ("a.webm", ["-c:v", "libvpx-vp9", "-c:a", "libopus"]),
+        ("a.ts", ["-c:v", "libx264", "-c:a", "aac"]),
+        ("a.mpg", ["-c:v", "mpeg2video", "-c:a", "mp2"]),
+        ("a.avi", ["-c:v", "mpeg4", "-c:a", "libmp3lame"]),
+        ("a.flv", ["-c:v", "flv", "-c:a", "libmp3lame"]),
+        ("a.ogv", ["-c:v", "libtheora", "-c:a", "libvorbis"]),
+        ("a.wmv", ["-c:v", "wmv2", "-c:a", "wmav2"]),
+    ],
+)
+def test_strict_decoding_accepts_intact_files(tmp_path, name, codecs):
+    clip = ffmpeg(
+        tmp_path / name,
+        *lavfi("testsrc2=s=160x120:r=25:d=2"), *lavfi("sine=duration=2:sample_rate=48000"), *codecs,
+    )  # fmt: skip
+    media = Media()
+    asset = media.ingest(clip)
+    assert asset.duration == pytest.approx(2, abs=0.1)
+    times = [time for time, _ in media.frames(asset)]
+    # Some muxers start the picture a few tens of ms in, which also leaves a sample at 2.0.
+    assert times[:4] == pytest.approx([0, 0.5, 1.0, 1.5], abs=0.05)
+    assert len(media.audio(asset)) / AUDIO_RATE == pytest.approx(2, abs=0.1)
+    assert len(media.shots(asset)) == 1

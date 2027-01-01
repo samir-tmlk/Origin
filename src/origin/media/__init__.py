@@ -7,6 +7,7 @@ import hashlib
 import json
 import math
 from collections.abc import Iterator
+from contextlib import closing
 from fractions import Fraction
 from itertools import pairwise
 from pathlib import Path
@@ -17,7 +18,7 @@ from scenedetect.detector import FlashFilter
 
 from origin.contracts import Interval, MediaAsset, Shot
 
-from ._ffmpeg import CONTAINERS, PROTOCOLS, MediaError, input_args, run, stream
+from ._ffmpeg import CONTAINERS, PROTOCOLS, MediaError, input_args, lines, run, stream
 
 __all__ = ["AUDIO_RATE", "Media", "MediaError"]
 
@@ -79,18 +80,16 @@ class Media:
         tolerance = max(0.5, 2 / fps) if fps else 0.5
         if declared and measured < declared - tolerance:
             raise MediaError(f"truncated file: header says {declared:.2f} s, data ends at {measured:.2f} s")
-        duration = declared or measured
+        duration = max(declared or 0.0, measured)  # a header can understate what the file holds
         if duration <= 0:
             raise MediaError("could not determine a duration")
 
-        # A readable header does not prove the picture can be decoded.
-        first = run(
+        # Decode the whole picture: a readable header and first frame do not prove the rest is intact.
+        run(
             ["ffmpeg", "-nostdin", "-v", "error", *input_args(path), "-map", "0:V:0",
-             "-frames:v", "1", "-vf", "scale=16:16", "-pix_fmt", "gray", "-f", "rawvideo", "pipe:1"],
+             "-fps_mode", "passthrough", "-f", "null", "-"],
             self.timeout,
         )  # fmt: skip
-        if not first:
-            raise MediaError("no decodable video frame")
 
         with path.open("rb") as handle:
             digest = hashlib.file_digest(handle, "sha256").hexdigest()
@@ -115,10 +114,11 @@ class Media:
         )
         cuts: list[FrameTimecode] = []
         timecode = None
-        for index, (_, frame) in enumerate(self.frames(asset, fps=rate, max_side=DETECT_SIDE)):
-            timecode = FrameTimecode(index, fps=rate)
+        for time, frame in self.frames(asset, fps=rate, max_side=DETECT_SIDE):
+            timecode = FrameTimecode(math.floor(time * rate + 1e-6), fps=rate)  # the sample's slot
             cuts += detector.process_frame(timecode, frame)
-        cuts += detector.post_process(timecode)
+        if timecode is not None:
+            cuts += detector.post_process(timecode)
 
         times = sorted({c.frame_num / rate for c in cuts})
         edges = [0.0, *(t for t in times if 0 < t < asset.duration), asset.duration]
@@ -134,6 +134,7 @@ class Media:
     ) -> Iterator[tuple[float, np.ndarray]]:
         """Yield (time, BGR uint8 image) every 1/fps seconds: the picture on screen at that time.
 
+        No time is earlier than the first picture (video can start after the file does).
         `max_side` shrinks (never enlarges) the longer side.
         """
         if not (math.isfinite(fps) and fps > 0):
@@ -144,6 +145,7 @@ class Media:
             raise MediaError("asset has no frame size; ingest it first")
         scale = min(1.0, max_side / max(asset.width, asset.height)) if max_side else 1.0
         width, height = (max(1, round(side * scale)) for side in (asset.width, asset.height))
+        delay = self._video_delay(Path(asset.path))
         args = [
             "ffmpeg", "-nostdin", "-v", "error", *input_args(Path(asset.path)), "-map", "0:V:0",
             # round=up makes output slot i hold the last source frame at or before i/fps.
@@ -152,7 +154,11 @@ class Media:
         ]  # fmt: skip
         count = 0
         for count, data in enumerate(stream(args, width * height * 3, self.timeout), start=1):
-            yield (count - 1) / fps, np.frombuffer(data, np.uint8).reshape(height, width, 3)
+            # The fps filter fills the slots before the first picture with copies of it. Drop them,
+            # except the one during which the picture appears: report that at the time it appears.
+            if count / fps > delay:
+                time = max((count - 1) / fps, delay)
+                yield time, np.frombuffer(data, np.uint8).reshape(height, width, 3)
         if not count:
             raise MediaError("no video frames decoded")
 
@@ -173,29 +179,48 @@ class Media:
 
     # Internals
 
+    def _probe_args(self, path: Path, *show: str) -> list[str]:
+        return [
+            "ffprobe", "-v", "error", "-protocol_whitelist", PROTOCOLS, "-format_whitelist", CONTAINERS,
+            *show, f"file:{path}",
+        ]  # fmt: skip
+
     def _probe(self, path: Path, *show: str) -> dict:
-        out = run(
-            ["ffprobe", "-v", "error", "-protocol_whitelist", PROTOCOLS, "-format_whitelist", CONTAINERS,
-             *show, "-of", "json", f"file:{path}"],
-            self.timeout,
-        )  # fmt: skip
-        return json.loads(out)
+        return json.loads(run(self._probe_args(path, *show, "-of", "json"), self.timeout))
+
+    def _video_delay(self, path: Path) -> float:
+        """Seconds from the start of the file to the first picture."""
+        info = self._probe(
+            path, "-select_streams", "V:0", "-show_entries", "stream=start_time:format=start_time"
+        )
+        streams = info.get("streams") or [{}]
+        video = _number(streams[0].get("start_time"))
+        file = _number(info.get("format", {}).get("start_time"))
+        return 0.0 if video is None or file is None else max(0.0, video - file)
 
     def _packet_span(self, path: Path, start: float) -> float:
         """Seconds of media actually present, from packet timestamps (nothing is decoded).
 
-        Catches truncated files and headers that understate or omit the duration.
+        Catches truncated files and headers that understate or omit the duration. Packets are read
+        one at a time: the size and duration limits do not usefully bound how many there are.
         """
-        packets = self._probe(path, "-show_entries", "packet=pts_time,duration_time,flags")
-        ends = [
-            pts + (_number(p.get("duration_time")) or 0.0)
-            for p in packets.get("packets", [])
-            # "D" marks packets an edit list discards; they are not part of playback.
-            if "D" not in p.get("flags", "") and (pts := _number(p.get("pts_time"))) is not None
-        ]
-        if not ends:
+        args = self._probe_args(
+            path, "-show_entries", "packet=pts_time,duration_time,flags", "-of", "compact=p=0"
+        )
+        span = None
+        with closing(lines(args, self.timeout)) as rows:
+            for row in rows:
+                packet = dict(field.partition("=")[::2] for field in row.split("|"))
+                pts = _number(packet.get("pts_time"))
+                # "D" marks packets an edit list discards; they are not part of playback.
+                if pts is None or "D" in packet.get("flags", ""):
+                    continue
+                end = pts + (_number(packet.get("duration_time")) or 0.0) - start
+                span = end if span is None else max(span, end)
+                self._check_duration(span)
+        if span is None:
             raise MediaError("file holds no media data")
-        return max(ends) - start
+        return span
 
     def _check_duration(self, seconds: float | None) -> None:
         if seconds is not None and seconds > self.max_duration:
