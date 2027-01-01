@@ -317,6 +317,20 @@ def test_a_silent_reviewer_is_replaced_not_trusted(repo):
     assert [m for r, m in script.calls if r == "reviewer"] == ["neon", "astra"]
 
 
+def test_reviewer_is_not_shown_the_test_writers_files_as_the_builders(repo):
+    script = Script()
+    conduct(repo, script)
+    assert all("assert f() == 1" not in p for r, p in script.prompts if r == "reviewer")
+
+
+def test_endless_objections_are_settled_by_an_arbiter(repo):
+    bad = lambda cwd: json_reply(findings=[{"severity": "blocking", "claim": "one more thing"}])
+    script = Script(reviewer=[bad], arbiter=[lambda cwd: json_reply(overturned=["R1-1"])])
+    c = conduct(repo, script)
+    assert c.of("T1")["phase"] == "merged" and c.of("T1")["reviews"] == 3
+    assert "one more thing" in (c.state_dir / "followups.md").read_text()
+
+
 def test_parse_takes_the_last_block_and_rejects_prose():
     assert parse('```json\n{"a":1}\n```\n```json\n{"a":2}\n```') == {"a": 2}
     assert parse("approve") is None

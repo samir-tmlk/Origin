@@ -177,7 +177,8 @@ class Conductor:
 
     def review(self, task, cwd, brief, builder_model):
         """Blind reviewers from other vendors. Returns blocking findings with ids."""
-        diff = gates.git(cwd, "diff", "main...HEAD", "--", ".", ":(exclude)uv.lock", ":(exclude)*package-lock.json")
+        diff = gates.git(cwd, "diff", "main...HEAD", "--", ".", ":(exclude)uv.lock", ":(exclude)*package-lock.json",
+                         ":(exclude)tests/acceptance")  # the test writer's files, not the builder's work
         if len(diff) > DIFF_CAP:
             diff = diff[:DIFF_CAP] + "\n[diff truncated: read the remaining files in the checkout]"
         seats = ["reviewer", "second_reviewer"] if task.get("core") else ["reviewer"]
@@ -215,6 +216,17 @@ class Conductor:
         self.discard(cwd)  # the work under dispute is committed; an arbiter changes nothing
         ruling = parse(reply.text) or {}
         return {str(i) for i in ruling.get("overturned", [])}
+
+    def settle(self, task, cwd, brief, builder_model, findings):
+        """Fresh reviewers can object forever. From round three, an arbiter keeps only what must block."""
+        why = "Late review round. Uphold only if merging as it is would fail the brief or mislead a user."
+        overturned = self.arbitrate(task, cwd, brief, builder_model,
+                                    [{"id": f["id"], "why": why} for f in findings], findings)
+        with self.lock, (self.state_dir / "followups.md").open("a") as f:
+            for finding in findings:
+                if finding["id"] in overturned:
+                    f.write(f"- {task['id']}: {str(finding.get('claim'))[:400]}\n")
+        return [x for x in findings if x["id"] not in overturned]
 
     def merge(self, task, cwd):
         """Test the merged result first, then fast-forward main to exactly what was tested."""
@@ -364,6 +376,9 @@ class Conductor:
             if findings and disputes:
                 overturned = self.arbitrate(task, cwd, brief, name, disputes, findings)
                 findings = [f for f in findings if f["id"] not in overturned]
+            state["reviews"] = state.get("reviews", 0) + 1
+            if findings and state["reviews"] >= 3:
+                findings = self.settle(task, cwd, brief, name, findings)
             if findings:
                 state["feedback"] = "Blocking review findings:\n" + json.dumps(findings, indent=1)
                 self.log(task_id, "review_rejected", count=len(findings))
