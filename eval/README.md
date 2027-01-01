@@ -63,7 +63,9 @@ A montage has at most 100 clips and 600 seconds. Rendering has one deadline, 120
   stretch by at least half of their union; `removed` is matched on its source span instead.
 - `boundary_error` is the median distance from each internal cut to the nearest predicted one. It ignores
   extra cuts, which cost precision instead.
-- The outer 0.5 s of a withheld segment is ignored, so a neighbour's slightly late cut is not a false claim.
+- Any attribution on a withheld track counts, including a separate claim at either edge. A prediction for
+  the correct neighbouring source can cross the cut by up to 0.5 s or a quarter of the withheld segment,
+  whichever is shorter, if its intersection over union with that neighbour is at least half.
 - Segment metrics are averaged over montages. Edits, cuts and false attributions are pooled.
 
 ## Limits

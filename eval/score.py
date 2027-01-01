@@ -17,7 +17,6 @@ import time
 import traceback
 from collections import defaultdict
 from collections.abc import Callable, Iterable
-from dataclasses import dataclass
 from itertools import pairwise
 from pathlib import Path
 from statistics import fmean, median
@@ -27,6 +26,7 @@ from scipy.optimize import linear_sum_assignment
 
 from corpus.fetch import SPLITS, corpus_dir, load_manifest, local_sources
 from eval.montage import build_montage
+from eval.prediction import Prediction
 from origin.contracts import Block, EditKind, EditOperation, Interval, Report, Timeline
 
 TOLERANCE = 0.5  # seconds
@@ -36,17 +36,6 @@ TRANSFORMATIONS = {
 }  # fmt: skip
 SEEDS = {"tune": 10_000, "gate": 20_000, "final": 30_000}
 MONTAGES_PER_SOURCE = 2
-
-
-@dataclass(frozen=True)
-class Prediction:
-    """What a predictor may return to have more than its timeline scored. None means not measured."""
-
-    timeline: Timeline
-    candidates: list[tuple[Interval, list[str]]] | None = None  # montage interval, source ids best first
-    model_tokens: int | None = None
-    api_calls: int | None = None
-    partial: bool = False  # the run says that part of it failed or was cut short
 
 
 Predictor = Callable[[Path, dict[str, Path]], Timeline | Report | Prediction]
@@ -105,10 +94,21 @@ def _same_edit(predicted: EditOperation, truth: EditOperation) -> bool:
     return _same_stretch(predicted.query, truth.query)
 
 
-def _core(query: Interval) -> Interval:
-    """A segment without its edges, where a neighbour's slightly late cut is not a false claim."""
-    trim = min(TOLERANCE, (query.end - query.start) / 4)
-    return Interval(start=query.start + trim, end=query.end - trim)
+def _false_claim(predicted: Block, blocks: list[Block], index: int, *, audio: bool) -> bool:
+    """Allow a small cut error only for a claim extending from the matching neighbour."""
+    source = predicted.audio_source_id if audio else predicted.source_id
+    query = blocks[index].query
+    overlap = _overlap(predicted.query, query)
+    if source is None or not overlap:
+        return False
+    if overlap <= min(TOLERANCE, (query.end - query.start) / 4):
+        for adjacent in (index - 1, index + 1):
+            if 0 <= adjacent < len(blocks):
+                neighbour = blocks[adjacent]
+                expected = neighbour.audio_source_id if audio else neighbour.source_id
+                if source == expected and _same_stretch(predicted.query, neighbour.query):
+                    return False
+    return True
 
 
 def _f1(hits: int, predicted: int, truth: int) -> float:
@@ -167,12 +167,15 @@ def score_timeline(
 
     # False attribution: naming any source where the true one is not indexed.
     unknowable = false = 0
-    for block in truth.blocks:
+    for i, block in enumerate(truth.blocks):
         picture, sound = absent(block.source_id), block.audio_source_id in withheld
         if picture or sound:
-            inside = [p for p in prediction.blocks if _overlap(p.query, _core(block.query)) > 0]
             unknowable += 1
-            false += any((picture and p.source_id) or (sound and p.audio_source_id) for p in inside)
+            false += any(
+                (picture and _false_claim(p, truth.blocks, i, audio=False))
+                or (sound and _false_claim(p, truth.blocks, i, audio=True))
+                for p in prediction.blocks
+            )
 
     ranked = None
     if candidates is not None:

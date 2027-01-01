@@ -287,6 +287,7 @@ def _edits(clips: list[Clip], blocks: list[Block]) -> list[EditOperation]:
     for source_id in dict.fromkeys(b.source_id for b in blocks):
         uses = [b for b in blocks if b.source_id == source_id]
         spans = [b.reference for b in uses]
+        removed = []
         for i, (before, now) in enumerate(pairwise(uses), start=1):
             repeated = any(
                 min(now.reference.end, s.end) - max(now.reference.start, s.start) > MIN_GAP for s in spans[:i]
@@ -295,9 +296,10 @@ def _edits(clips: list[Clip], blocks: list[Block]) -> list[EditOperation]:
                 add(EditKind.REPEATED, now.query, source_id, now.reference)
             elif now.reference.start < before.reference.start:
                 add(EditKind.REORDERED, now.query, source_id, now.reference)
-            elif now.reference.start - before.reference.end > MIN_GAP:
+            if now.reference.start - before.reference.end > MIN_GAP:
                 skipped = Interval(start=before.reference.end, end=now.reference.start)
-                for span in _unused(skipped, spans):
+                for span in _unused(skipped, [*spans, *removed]):
+                    removed.append(span)
                     add(EditKind.REMOVED, None, source_id, span)
     return edits
 
@@ -399,7 +401,8 @@ def probe(path: Path) -> SourceInfo:
 
 def _decode_args(info: SourceInfo, lead: int) -> list[str]:
     # -copyts keeps the file's own timestamps, so a cut never depends on how exact the seek was.
-    return ["ffmpeg", "-nostdin", "-v", "error", "-threads", "2", "-copyts", *INPUT,
+    # -xerror prevents fps and aresample from concealing decode failures.
+    return ["ffmpeg", "-nostdin", "-v", "error", "-xerror", "-threads", "2", "-copyts", *INPUT,
             "-ss", str(lead), "-i", f"file:{info.path}"]  # fmt: skip
 
 
@@ -423,8 +426,7 @@ def _sound(info: SourceInfo | None, start: float, clip: Clip, speed: float, dead
     ]
     if speed != 1:
         filters.append(f"atempo={speed!r}")
-    # -xerror: otherwise FFmpeg skips sound it cannot decode, and the filter above fills the hole with silence.
-    data = _run([*_decode_args(info, lead), "-xerror", "-map", "0:a:0", "-af", ",".join(filters),
+    data = _run([*_decode_args(info, lead), "-map", "0:a:0", "-af", ",".join(filters),
                  "-ar", str(RATE), "-ac", "2", "-f", "s16le", "pipe:1"],
                 deadline - time.monotonic())  # fmt: skip
     missing = (wanted - len(data)) / (RATE * 4)

@@ -2,6 +2,7 @@
 
 import json
 import os
+import runpy
 import subprocess
 import sys
 from datetime import UTC, datetime
@@ -245,3 +246,25 @@ def test_the_command_rejects_damaged_sources(tmp_path):
     )  # fmt: skip
     assert json.loads(done.stdout.splitlines()[-1])["n"] == 0
     assert f"{entry.id} (damaged)" in done.stderr
+
+
+def test_module_entry_point_accepts_predictions_from_the_imported_scorer():
+    # The module entry point executes in a separate namespace from an orchestrator's import.
+    entry = runpy.run_path(score.__file__)
+    result = score.Prediction(timeline(block(0, 5)), model_tokens=7, api_calls=1, partial=True)
+    assert entry["_as_prediction"](result) is result
+
+
+@pytest.mark.parametrize("start,end", [(5, 5.4), (9.6, 10)])
+@pytest.mark.parametrize("audio", [False, True])
+def test_separate_edge_claims_count_even_when_naming_a_neighbour(start, end, audio):
+    truth = timeline(block(0, 5, "a", sound="a"), block(5, 10, "b", sound="b"), block(10, 15, "a", sound="a"))
+    claim = block(start, end, sound="a") if audio else block(start, end, "a")
+    prediction = timeline(block(0, start), claim, block(end, 15))
+    assert score.score_timeline(prediction, truth, withheld_sources={"b"})["false_attribution_rate"] == 1
+
+
+def test_a_wrong_neighbour_crossing_the_cut_is_a_false_claim():
+    truth = timeline(block(0, 5, "a"), block(5, 10, "b"))
+    prediction = timeline(block(0, 5.4, "c"), block(5.4, 10))
+    assert score.score_timeline(prediction, truth, withheld_sources={"b"})["false_attribution_rate"] == 1

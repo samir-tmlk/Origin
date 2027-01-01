@@ -155,9 +155,10 @@ def test_sound_that_does_not_decode_is_an_error_not_silence(numbered, tmp_path, 
         build_montage(numbered, tmp_path, recipe=[{"source_id": "mp4", "start": 1, "end": 3}])
 
 
-def test_damaged_sound_in_the_middle_of_a_file_is_an_error(numbered, tmp_path):
+@pytest.mark.parametrize("stream", ["a:0", "v:0"])
+def test_damaged_packets_in_the_middle_of_a_file_are_an_error(numbered, tmp_path, stream):
     packets = subprocess.check_output(
-        ["ffprobe", "-v", "error", "-select_streams", "a:0", "-show_entries", "packet=pts_time,pos,size",
+        ["ffprobe", "-v", "error", "-select_streams", stream, "-show_entries", "packet=pts_time,pos,size",
          "-of", "csv=p=0", str(numbered["mp4"])], text=True,
     )  # fmt: skip
     data = bytearray(numbered["mp4"].read_bytes())
@@ -282,3 +283,10 @@ def test_random_recipes_never_use_sound_that_stops_part_way(tmp_path):
                 assert heard is not None
                 own, silent = own + heard, silent + (not heard)
     assert own and swapped and silent
+
+
+def test_overlapping_jumps_count_each_omission_once():
+    edits = sequence_edits((0, 1), (6, 7), (2, 3), (8, 9))
+    assert [(start, end) for kind, start, end in edits if kind == EditKind.REMOVED] == [
+        (1, 2), (3, 6), (7, 8)
+    ]
