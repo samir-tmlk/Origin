@@ -57,12 +57,14 @@ class Aligner:
             tracks = [track_type(q, r) for q in queries for r in references]
             for segment in find_segments(tracks):
                 track = tracks[segment.line.track]
-                if isinstance(track, VisualTrack) and "candidate_offsets_seconds" in segment.measurement.data:
-                    resolved = _resolve_loop(segment, track, sounds)
+                if "candidate_offsets_seconds" in segment.measurement.data:
+                    # Only independently located sound may resolve a repeated picture.
+                    resolved = _resolve_loop(segment, track, sounds) if isinstance(track, VisualTrack) else None
                     if resolved is None:
+                        kind = "picture" if modality is Modality.VISUAL else "audio"
                         evidence.append(
                             measured(
-                                f"Repeated picture in {source_id} has no reliable source time",
+                                f"Repeated {kind} in {source_id} has no reliable source time",
                                 {
                                     "source_id": source_id,
                                     "modality": modality.value,

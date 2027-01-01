@@ -719,3 +719,46 @@ def test_alternating_frames_filling_reference_do_not_establish_a_clock():
     loop = np.tile(cycle, (40, 1))
     found, _ = Aligner().align([frames("q", loop)], "s", [frames("r", loop)])
     assert not found
+
+
+def test_repeated_sound_cannot_select_a_picture_offset():
+    cycle = np.random.default_rng(42).normal(size=(20, 256))
+    hashes = [str(i) for i in range(20)]
+    query = [frames("q", cycle), landmarks("q", np.arange(20) / 4, hashes)]
+    reference = [frames("r", np.tile(cycle, (4, 1))), landmarks("r", np.arange(80) / 4, hashes * 4)]
+    found, evidence = Aligner().align(query, "s", reference)
+    assert not found
+    assert {e.data["modality"] for e in evidence} == {"audio", "visual"}
+    for proof in evidence:
+        assert proof.tier is Tier.MEASURED
+        assert proof.data["candidate_offsets_seconds"] == [0, 5, 10, 15]
+
+
+def test_distant_audio_offsets_survive_jitter_and_speed_change():
+    times = np.arange(24) / 4
+    hashes = [str(i) for i in range(len(times))]
+    query = landmarks("q", times, hashes)
+    jitter = np.tile([-0.02, 0.02], 12)
+    reference = landmarks("r", np.r_[4 + 1.5 * times, 101 + 1.5 * times + jitter], hashes * 2)
+    found, evidence = Aligner().align([query], "s", [reference])
+    assert not found
+    assert evidence[0].data["candidate_offsets_seconds"] == pytest.approx([4, 101], abs=0.05)
+
+
+def test_distant_audio_loop_filling_reference_has_no_unique_time():
+    hashes = [str(i) for i in range(280)] * 2
+    sound = landmarks("r", np.arange(len(hashes)) / 4, hashes)
+    found, evidence = Aligner().align([sound], "s", [sound])
+    assert not found
+    assert evidence[0].data["unique_samples"] == 0
+
+
+@pytest.mark.parametrize("period", [20, 100])
+def test_distinctive_audio_ending_locates_repeated_sound(period):
+    hashes = [str(i) for i in range(period + 8)]
+    query = landmarks("q", np.arange(len(hashes)) / 4, hashes)
+    source = hashes[:period] * 2 + hashes
+    reference = landmarks("r", np.arange(len(source)) / 4, source)
+    found, _ = Aligner().align([query], "s", [reference])
+    assert len(found) == 1
+    assert near(found[0].reference, period / 2, len(source) / 4, 0.01)

@@ -336,6 +336,63 @@ class AudioTrack:
     def polish(self, line: Line, rows: np.ndarray) -> Line:
         return line
 
+    def _rivals(self, line: Line, matching: np.ndarray, informative: np.ndarray) -> dict:
+        """Look for coherent repeats across the entire reference, including offsets lost in seeding.
+
+        At the fitted speed, each matching pair votes for an interval of possible offsets.
+        Slide a tolerance-wide radius over those votes, counting each query row only once.
+        """
+        pairs = np.isin(self.pair_row, matching)
+        offsets = self.pair_r[pairs] - line.speed * self.pair_q[pairs]
+        rows = self.pair_row[pairs]
+        width = 2 * self.tolerance
+        other = np.flatnonzero(np.abs(offsets - line.offset) > self.tolerance)
+        if len(other) < len(matching) / 2:
+            return {}
+        order = other[np.argsort(offsets[other])]
+        offsets, rows = offsets[order], rows[order]
+        starts = np.flatnonzero(np.r_[True, np.diff(offsets) > 0])
+        stops = np.searchsorted(offsets, offsets[starts] + width, side="right")
+        counts = stops - starts
+        peaks = np.flatnonzero(counts >= len(matching) / 2)
+        candidates = [line.offset]
+        checked = [line.offset]
+        partial = []
+        shared = np.zeros(len(matching), dtype=bool)
+        for peak in peaks[np.argsort(-counts[peaks], kind="stable")]:
+            start, stop = starts[peak], stops[peak]
+            offset = float((offsets[start] + offsets[stop - 1]) / 2)
+            if any(abs(offset - o) <= width for o in checked):
+                continue
+            fits = np.isin(matching, rows[start:stop])
+            count = int(fits.sum())
+            if count < len(matching) / 2:
+                continue
+            predicted = line.speed * self.times[matching] + offset
+            overlap = (predicted >= self.ref_times[0] - self.tolerance) & (
+                predicted <= self.ref_times[-1] + self.tolerance
+            )
+            if count < 0.9 * overlap.sum():
+                continue
+            checked.append(offset)
+            shared |= fits
+            if count >= 0.9 * len(matching):
+                candidates.append(offset)
+            else:
+                partial.append({"offset_seconds": round(offset, 4), "matching_samples": count})
+
+        # A distinctive ending can locate even a long loop. Apply the same minimum
+        # of independent hashes to the landmarks that distinguish the placement.
+        distinguishing = informative[~np.isin(informative, matching[shared])]
+        unique = len(np.unique(self.hashes[distinguishing]))
+        if unique >= self.MIN_INFORMATIVE:
+            return {}
+        return {
+            "candidate_offsets_seconds": sorted(round(o, 4) for o in candidates),
+            "partial_repeats": partial,
+            "unique_samples": unique,
+        }
+
     def measure(self, line: Line, rows: np.ndarray) -> Measurement:
         """A landmark is informative when its hash does not recur in the matched stretch or right beside it.
 
@@ -370,6 +427,7 @@ class AudioTrack:
                 "matched_samples": hits,
                 "informative_samples": informative,
                 "matches_expected_by_chance": round(chance, 3),
+                **(self._rivals(line, rows[hit], once) if enough else {}),
             },
         )
 
