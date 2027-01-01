@@ -244,19 +244,24 @@ class Conductor:
     def merge(self, task, cwd):
         """Test the merged result first, then fast-forward main to exactly what was tested."""
         with self.merge_lock:
-            done = subprocess.run(["git", "merge", "--no-edit", "main"], cwd=cwd, capture_output=True, check=False)
-            if done.returncode:
-                gates.git(cwd, "merge", "--abort", check=False)
-                return "Merging main into your branch conflicts. Main changed under you."
-            failure = self.verify(task, cwd)
-            if failure:
-                return f"Checks fail once merged with main:\n{failure}"
-            if gates.leaked_secret(self.root, cwd, "main..HEAD"):
-                gates.git(cwd, "reset", "-q", "--hard", "main")  # drop the history that holds it
-                return "An API key was committed, so your branch was reset. Read keys from the environment."
-            gates.git(self.root, "merge", "-q", "--ff-only", f"lane/{task['id']}")
-            self.publish()
-        return ""
+            for _ in range(3):  # main can move while the checks run
+                done = subprocess.run(["git", "merge", "--no-edit", "main"], cwd=cwd, capture_output=True,
+                                      check=False)
+                if done.returncode:
+                    gates.git(cwd, "merge", "--abort", check=False)
+                    return "Merging main into your branch conflicts. Main changed under you."
+                failure = self.verify(task, cwd)
+                if failure:
+                    return f"Checks fail once merged with main:\n{failure}"
+                if gates.leaked_secret(self.root, cwd, "main..HEAD"):
+                    gates.git(cwd, "reset", "-q", "--hard", "main")  # drop the history that holds it
+                    return "An API key was committed, so your branch was reset. Read keys from the environment."
+                forward = subprocess.run(["git", "merge", "-q", "--ff-only", f"lane/{task['id']}"],
+                                         cwd=self.root, capture_output=True, check=False)
+                if not forward.returncode:
+                    self.publish()
+                    return ""
+        return "Could not merge: main kept moving or has uncommitted changes."
 
     def publish(self):
         """Keep GitHub current. A failed push never undoes a merge."""
