@@ -187,6 +187,52 @@ class VisualTrack:
         nearby = np.asarray(nearby)
         return distance, nearby, nearby - distance >= np.maximum(4, 0.4 * distance)
 
+    def _rivals(self, line: Line, rows: np.ndarray, distance: np.ndarray) -> dict:
+        """Check for shifts that reproduce the sequence anywhere in the reference.
+
+        Vote beyond the pair cap used for fitting. A loop can even fill the whole reference,
+        leaving no second full placement, so also count frames shared by partial repeats.
+        """
+        matched = self._nearest(line.at(self.times[rows]))
+        shifts = []
+        for row, ref, d in zip(rows, matched, distance, strict=True):
+            similar = np.flatnonzero((self.distance[row] <= d + 3) & ~self.ref_held)
+            delta = self.ref_times[similar] - self.ref_times[ref]
+            bins = np.rint(delta / self.ref_dt).astype(int)
+            shifts.append(np.unique(bins[np.abs(bins) >= 2]))
+        if sum(not len(v) for v in shifts) >= self.MIN_INFORMATIVE:
+            return {}
+
+        bins, votes = np.unique(np.concatenate(shifts), return_counts=True)
+        candidates = [line.offset]
+        partial = []
+        shared = np.zeros(len(rows), dtype=bool)
+        for k in bins[votes >= len(rows) / 2]:
+            shift = float(k * self.ref_dt)
+            other = self._along(line, rows, shift)
+            fits = (other < self.MATCH_BITS) & (other <= distance + 3)
+            count = int(fits.sum())
+            overlap = np.isfinite(other)
+            # A slow pan can have many close frames. The competing sequence must
+            # also fit as well on average over the entire overlapping stretch.
+            if count < len(rows) / 2 or count < 0.9 * overlap.sum():
+                continue
+            if (other[overlap] - distance[overlap]).mean() > 0.5:
+                continue
+            shared |= fits
+            offset = line.offset + shift
+            if count == len(rows):
+                candidates.append(offset)
+            else:
+                partial.append({"offset_seconds": round(offset, 4), "matching_samples": count})
+        if len(candidates) == 1 and (not partial or (~shared).sum() >= self.MIN_INFORMATIVE):
+            return {}
+        return {
+            "candidate_offsets_seconds": sorted(round(o, 4) for o in candidates),
+            "partial_repeats": partial,
+            "unique_samples": int((~shared).sum()),
+        }
+
     def measure(self, line: Line, rows: np.ndarray) -> Measurement:
         """In a static run every offset fits equally well, so nothing is informative.
 
@@ -202,9 +248,11 @@ class VisualTrack:
         needed = mean * (self.MIN_GAIN + self.SHORT_MATCH_GAIN / hits)
         distinct = min(1.0, informative / 6, informative / hits / 0.5)
         score = hits / len(rows) * (1 - mean / 128) * distinct
+        accepted = informative >= self.MIN_INFORMATIVE and float((nearby - distance).mean()) >= needed
+        rivals = self._rivals(line, matching, distance) if accepted else {}
         return Measurement(
             score,
-            informative >= self.MIN_INFORMATIVE and float((nearby - distance).mean()) >= needed,
+            accepted,
             {
                 "compared_samples": len(rows),
                 "matched_samples": hits,
@@ -212,6 +260,7 @@ class VisualTrack:
                 "mean_hamming_bits": round(mean, 2),
                 "mean_hamming_bits_nearby": round(float(nearby.mean()), 2),
                 "match_threshold_bits": self.MATCH_BITS,
+                **rivals,
             },
         )
 

@@ -26,7 +26,7 @@ FASTEST = 2.0  # highest playback speed considered
 MIN_SWAP = 1.0  # shorter sound overlaps are boundary error or a cross-fade
 SAME_CUT = 1.0  # picture and sound of one edit may be cut this far apart
 MIN_JUMP = 0.5  # smallest source-clock jump reported as an edit
-CONTINUOUS = 0.25  # a source clock this close to unbroken ran on underneath a cutaway
+SPEED_DRIFT = 0.25  # minimum accumulated clock difference in seconds
 MIN_SPEED_CHANGE = 0.03
 
 Measure = Callable[..., Evidence]
@@ -307,10 +307,10 @@ class _Reconstruction:
 
     def _speed(self, piece: Piece, what: str) -> None:
         source, speed, query = piece.corr.source_id, piece.corr.speed, piece.corr.query
-        if abs(speed - piece.rate) * (query.end - query.start) > CONTINUOUS:
+        if abs(speed - piece.rate) * (query.end - query.start) > SPEED_DRIFT:
             speed = piece.rate  # the stated speed contradicts the intervals, which all arithmetic here uses
         change = abs(speed - 1)
-        if change >= MIN_SPEED_CHANGE and change * (piece.end - piece.start) >= CONTINUOUS:
+        if change >= MIN_SPEED_CHANGE and change * (piece.end - piece.start) >= SPEED_DRIFT:
             self._edit(
                 EditKind.SPEED,
                 f"{what} of {source} plays at {speed:g}x",
@@ -443,7 +443,7 @@ class _Reconstruction:
 
         between = previous.end, piece.start
         elapsed = between[1] - between[0]
-        if abs(resumed - left - elapsed * previous.rate) <= CONTINUOUS:
+        if resumed - left < MIN_JUMP:
             return
         track = self.picture if what == "picture" else self.sound
         unknown = max(0.0, elapsed - sum(max(0.0, _overlap(p.span, between)) for p in track))

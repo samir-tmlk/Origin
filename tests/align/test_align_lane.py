@@ -663,3 +663,59 @@ def test_static_frames_do_not_borrow_support_from_motion(before, held, after):
     spans = [(0, before), (before + held, before + held + after)]
     assert [(c.query.start, c.query.end) for c in found] == [(a, b) for a, b in spans if b > a]
     assert sum(e.data["compared_samples"] for e in proof) == 4 * (before + after)
+
+
+def test_overwrite_of_both_tracks_removes_equal_duration_source_gap():
+    timeline, _ = rebuild(
+        24,
+        *[
+            match(f"{modality.value}{start}", source, (start, start + 8), (ref, ref + 8), modality)
+            for modality in Modality
+            for source, start, ref in [("talk", 0, 10), ("city", 8, 0), ("talk", 16, 26)]
+        ],
+    )
+    assert kinds(timeline) == [EditKind.REMOVED]
+    assert timeline.edits[0].source_id == "talk"
+    assert near(timeline.edits[0].reference, 18, 26, 0.01)
+
+
+@pytest.mark.parametrize("period", [2, 20, 280])
+def test_loop_has_no_unique_picture_clock(period):
+    cycle = np.random.default_rng(42).normal(size=(period, 256))
+    reference = frames("r", np.tile(cycle, (max(4, 40 // period), 1)))
+    query = frames("q", np.tile(cycle, (10, 1))[:20])
+    found, evidence = Aligner().align([query], "s", [reference])
+    assert not found
+    assert evidence[0].tier is Tier.MEASURED
+    assert {0, period / 4} <= set(evidence[0].data["candidate_offsets_seconds"])
+
+
+def test_audio_selects_one_of_several_picture_offsets():
+    cycle = np.random.default_rng(42).normal(size=(20, 256))
+    hashes = [str(i) for i in range(80)]
+    query = [frames("q", cycle), landmarks("q", np.arange(20) / 4, hashes[40:60])]
+    reference = [frames("r", np.tile(cycle, (4, 1))), landmarks("r", np.arange(80) / 4, hashes)]
+    found, evidence = Aligner().align(query, "s", reference)
+    (picture,) = [c for c in found if c.modality is Modality.VISUAL]
+    (sound,) = [c for c in found if c.modality is Modality.AUDIO]
+    assert near(picture.reference, 10, 15, 0.01)
+    proof = next(e for e in evidence if e.id in picture.evidence_ids)
+    assert proof.data["candidate_offsets_seconds"] == [0, 5, 10, 15]
+    assert proof.data["audio_evidence_ids"] == sound.evidence_ids
+
+
+def test_distinctive_ending_locates_loop_without_audio():
+    rng = np.random.default_rng(50)
+    cycle, ending = rng.normal(size=(20, 256)), rng.normal(size=(8, 256))
+    reference = frames("r", np.vstack([cycle, cycle, cycle, ending]))
+    query = frames("q", np.vstack([cycle, ending]))
+    found, _ = Aligner().align([query], "s", [reference])
+    assert len(found) == 1
+    assert near(found[0].reference, 10, 17, 0.01)
+
+
+def test_alternating_frames_filling_reference_do_not_establish_a_clock():
+    cycle = np.random.default_rng(42).normal(size=(2, 256))
+    loop = np.tile(cycle, (40, 1))
+    found, _ = Aligner().align([frames("q", loop)], "s", [frames("r", loop)])
+    assert not found
