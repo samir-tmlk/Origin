@@ -115,7 +115,8 @@ def samples(path: str, stream: int, duration: float) -> np.ndarray:
 @contextmanager
 def _ffmpeg(args: list[str], duration: float, log: BinaryIO) -> Iterator[BinaryIO]:
     """Yield FFmpeg's output. Raises if it fails or takes far longer than the media lasts."""
-    command = ["ffmpeg", "-nostdin", "-hide_banner", "-nostats", *_SAFE_INPUT, *args]
+    # Without -xerror FFmpeg can report a decoding error and still exit successfully with partial output.
+    command = ["ffmpeg", "-nostdin", "-hide_banner", "-nostats", "-xerror", *_SAFE_INPUT, *args]
     limit = 60 + 4 * duration
     overran = threading.Event()
     with subprocess.Popen(command, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=log) as process:

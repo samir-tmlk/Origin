@@ -1,5 +1,6 @@
 """Implements ports.Fingerprinter: PDQ frame hashes and audio landmarks."""
 
+import cv2
 import numpy as np
 import pdqhash
 from scipy.ndimage import maximum_filter
@@ -8,6 +9,7 @@ from origin.contracts import Fingerprint, MediaAsset, Modality
 
 from . import decode
 
+MIN_LUMA_STD = 3.0  # standard deviation in 8-bit luma levels
 MIN_QUALITY = 50  # PDQ's own 0-100 detail score; below it the hash mostly describes noise
 
 WINDOW = 1024  # 64 ms, 15.6 Hz per bin
@@ -47,6 +49,9 @@ class Fingerprinter:
 
 def _pdq(frame: np.ndarray, mirrored: bool) -> str | None:
     """None for a near-uniform frame."""
+    # Many faint edges can give a nearly flat frame a high PDQ detail score.
+    if cv2.cvtColor(frame, cv2.COLOR_RGB2GRAY).std() < MIN_LUMA_STD:
+        return None
     bits, quality = pdqhash.compute(np.ascontiguousarray(frame[:, ::-1] if mirrored else frame))
     return np.packbits(bits).tobytes().hex() if quality >= MIN_QUALITY else None
 

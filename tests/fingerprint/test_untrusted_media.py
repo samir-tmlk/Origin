@@ -68,6 +68,17 @@ def test_a_huge_timestamp_gap_is_not_filled_with_silence(tmp_path):
     assert int(done.stdout) * unit < 400e6  # filling the gap took 1.5 GB
 
 
+def test_truncated_pcm_after_valid_samples_reports_failure(tmp_path):
+    path = tmp_path / "truncated.wav"
+    ffmpeg("-f", "lavfi", "-i", "sine=d=5:r=16000", "-c:a", "pcm_s16le", path)
+    assert len(decode.samples(str(path), 0, 5)) == 5 * decode.SAMPLE_RATE
+    # Keep several seconds of valid audio and half of a final 16-bit sample.
+    with path.open("r+b") as stream:
+        stream.truncate(path.stat().st_size - 40001)
+    with pytest.raises(RuntimeError, match="ffmpeg failed"):
+        decode.samples(str(path), 0, 5)
+
+
 def test_decoding_stops_at_the_declared_duration(tmp_path):
     path = tmp_path / "long.mkv"
     ffmpeg("-f", "lavfi", "-i", "testsrc=s=320x240:d=30", "-f", "lavfi", "-i", "sine=d=30", path)

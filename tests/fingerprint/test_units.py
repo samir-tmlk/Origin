@@ -125,6 +125,15 @@ def test_sources_sharing_part_of_a_steady_sound_rank_below_the_whole(tmp_path):
     assert set(found[1:6]) == {f"distractor-{i:02}" for i in range(5)}
 
 
+@pytest.mark.parametrize("mirrored", [False, True])
+def test_faint_checkerboard_is_ignored_even_with_many_edges(mirrored):
+    y, x = np.indices((320, 320))
+    cells = (x // 5 + y // 5) % 2
+    rgb = np.repeat(cells[:, :, None], 3, axis=2).astype(np.uint8)
+    assert printer._pdq(125 + 3 * rgb, mirrored) is None
+    assert printer._pdq(255 * rgb, mirrored) is not None
+
+
 def test_landmarks_do_not_depend_on_block_size(monkeypatch):
     sound = tones(20)
     whole = printer.landmarks(sound)
