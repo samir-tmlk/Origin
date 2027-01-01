@@ -60,6 +60,7 @@ class VisualTrack:
     SHORT_MATCH_GAIN = 1.5
 
     def __init__(self, query: Fingerprint, reference: Fingerprint):
+        self.query_asset, self.reference_asset = query.asset_id, reference.asset_id
         self.mirrored = query.mirrored != reference.mirrored
         self.times, q_hashes = _sorted(query)
         self.ref_times, r_hashes = _sorted(reference)
@@ -207,10 +208,13 @@ class AudioTrack:
     EDGE_REACH = 1.0  # a lone unambiguous landmark this close to a segment still belongs to it
     MIN_INFORMATIVE = 5
     MAX_PAIRS_PER_HASH = 10_000  # beyond this a hash is a hum, not a landmark
+    RETURNS_WITHIN = 60.0  # seconds within which a recurring hash says nothing about the offset
 
     def __init__(self, query: Fingerprint, reference: Fingerprint):
+        self.query_asset, self.reference_asset = query.asset_id, reference.asset_id
         self.times, q_hashes = _sorted(query)
         self.ref_times, r_hashes = _sorted(reference)
+        self.hashes = np.asarray(q_hashes)
         self.dt = min(_step(self.times, 0.25), 0.5)
         self.ref_dt = min(_step(self.ref_times, 0.25), 0.5)
         self.tolerance = 0.1
@@ -256,16 +260,30 @@ class AudioTrack:
         return line
 
     def measure(self, line: Line, rows: np.ndarray) -> Measurement:
-        """A landmark is informative when its hash does not recur near the matched position."""
-        hit, recurs = (flags[rows] for flags in self._hits(line))
-        hits, informative = int(hit.sum()), int((hit & ~recurs).sum())
+        """A landmark is informative when its hash does not recur in the matched stretch or right beside it.
+
+        A sound that keeps returning fits this offset and others alike. The search is bounded because over
+        an hour of sound hashes recur by chance; a hash returning at longer intervals still counts only once.
+        """
+        hit = self._hits(line)[0][rows]
+        hits = int(hit.sum())
         if not hits:
             return Measurement(0.0, False, {})
+        matched = line.at(self.times[rows[hit]])
+        away = np.abs(self.pair_r - line.at(self.pair_q))
+        elsewhere = (
+            (away > self.tolerance)
+            & (away <= self.RETURNS_WITHIN)
+            & (self.pair_r >= matched.min() - NEIGHBOURHOOD)
+            & (self.pair_r <= matched.max() + NEIGHBOURHOOD)
+        )
+        once = rows[hit & ~np.isin(rows, self.pair_row[elsewhere])]
+        informative = len(np.unique(self.hashes[once]))
         pairs = int(np.isin(self.pair_row, rows).sum())
         span = max(float(self.ref_times[-1] - self.ref_times[0]), 2 * self.tolerance)
         chance = pairs * 2 * self.tolerance / span
         score = (1 - np.exp(-informative / 5)) * (0.7 + 0.3 * hits / len(rows))
-        score *= min(1.0, informative / hits / 0.3)
+        score *= min(1.0, len(once) / hits / 0.3)
         enough = informative >= max(self.MIN_INFORMATIVE, chance + 4 * np.sqrt(chance))
         return Measurement(
             float(score),

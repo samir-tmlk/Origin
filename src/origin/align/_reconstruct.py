@@ -24,6 +24,7 @@ SAME_CLOCK = 0.5  # picture and sound closer than this are in sync, given frame 
 EDGE = 0.25  # a boundary is known no better than the spacing of samples and landmarks
 FASTEST = 2.0  # highest playback speed considered
 MIN_SWAP = 1.0  # shorter sound overlaps are boundary error or a cross-fade
+SAME_CUT = 1.0  # picture and sound of one edit may be cut this far apart
 MIN_JUMP = 0.5  # smallest source-clock jump reported as an edit
 CONTINUOUS = 0.25  # a source clock this close to unbroken ran on underneath a cutaway
 MIN_SPEED_CHANGE = 0.03
@@ -42,6 +43,10 @@ class Piece:
 
     def ref(self, t: float) -> float:
         return _ref(self.corr, t)
+
+    def when(self, ref: float) -> float:
+        """The submission time at which this piece uses that moment of the source."""
+        return self.start + (ref - self.ref(self.start)) / self.rate
 
     @property
     def span(self) -> Span:
@@ -62,6 +67,13 @@ def _rate(c: Correspondence) -> float:
 
 def _ref(c: Correspondence, t: float) -> float:
     return c.reference.start + (t - c.query.start) * _rate(c)
+
+
+def _by_source(pieces: Iterable[Piece]) -> dict[str, list[Piece]]:
+    out: dict[str, list[Piece]] = {}
+    for piece in pieces:
+        out.setdefault(piece.corr.source_id, []).append(piece)
+    return out
 
 
 def _overlap(a: Span, b: Span) -> float:
@@ -145,6 +157,7 @@ class _Reconstruction:
         self.audio = [c for c in usable if c.modality is Modality.AUDIO]
         self.picture = self._choose_picture()
         self.sound = self._choose_sound()
+        self.swaps = [(sound, *swap) for sound in self.sound for swap in self._foreign(sound)]
 
     def _choose_picture(self) -> list[Piece]:
         """Between near-equal sources, prefer the one the sound agrees with, then the one used most."""
@@ -171,12 +184,27 @@ class _Reconstruction:
     def _replaced(self, picture: Piece, sound: Piece) -> list[Span]:
         """Where the sound demonstrably comes from somewhere other than the picture."""
         span = max(picture.start, sound.start), min(picture.end, sound.end)
-        if span[1] - span[0] < MIN_SWAP or _in_sync(picture.corr, sound.corr, span):
+        if span[1] <= span[0] or _in_sync(picture.corr, sound.corr, span):
             return []
         # Two indexed copies of one video: where the sound's source shows this very picture too, nothing
         # is replaced. That holds only for as long as the second copy was actually matched.
         copies = _agreement(sound.corr, _whole(self.visual), span)
-        return [s for s in _subtract(span, copies) if s[1] - s[0] >= MIN_SWAP]
+        return _subtract(span, copies)
+
+    def _foreign(self, sound: Piece) -> list[tuple[Span, list[Piece]]]:
+        """Stretches of foreign sound, each with the shots it plays over.
+
+        Shots are joined before the minimum applies: under fast cutting no single shot may reach it.
+        """
+        stretches: list[tuple[Span, list[Piece]]] = []
+        for picture in self.picture:
+            for span in self._replaced(picture, sound):
+                if stretches and span[0] - stretches[-1][0][1] <= EPSILON:
+                    (start, _), shots = stretches[-1]
+                    stretches[-1] = ((start, span[1]), [*shots, picture])
+                else:
+                    stretches.append((span, [picture]))
+        return [(span, shots) for span, shots in stretches if span[1] - span[0] >= MIN_SWAP]
 
     def _regions(self) -> list[tuple[float, float, Piece | None]]:
         """The whole submission, cut wherever the picture changes and wherever sound starts or stops.
@@ -247,7 +275,7 @@ class _Reconstruction:
         numbers = {k: round(v, 4) if isinstance(v, float) else v for k, v in data.items()}
         numbers["query_seconds"] = [round(t, 4) for t in query]
         numbers["reference_seconds"] = [round(t, 4) for t in reference]
-        numbers["from_correspondences"] = [p.corr.id for p in pieces]
+        numbers["from_correspondences"] = list(dict.fromkeys(p.corr.id for p in pieces))
         proof = self.measure(summary, numbers, kind.value, self.asset.id, source_id)
         self.evidence[proof.id] = proof
         cited = dict.fromkeys(i for p in pieces for i in p.corr.evidence_ids)
@@ -270,16 +298,10 @@ class _Reconstruction:
             for a, b in _subtract(sound.span, _agreement(sound.corr, shown, sound.span)):
                 if b - a >= MIN_SWAP:
                     self._speed(replace(sound, start=a, end=b), "sound")
-        self._order(self.picture, "picture")
-        # Where the picture is unknown, the sound alone can still show a cut in its source.
-        unseen = [
-            s
-            for s in self.sound
-            if sum(max(0.0, _overlap(p.span, s.span)) for p in self.picture) < (s.end - s.start) / 2
-        ]
-        self._order(unseen, "sound")
-        for sound in self.sound:
-            self._swap(sound)
+        self._picture_order()
+        self._sound_order()
+        for swap in self.swaps:
+            self._swap(*swap)
         self.edits.sort(key=lambda e: e.query.start)
 
     def _speed(self, piece: Piece, what: str) -> None:
@@ -312,39 +334,102 @@ class _Reconstruction:
                 piece.ref_span,
             )
 
-    def _order(self, pieces: list[Piece], what: str) -> None:
+    def _picture_order(self) -> None:
         """Follow each source's clock through the submission and report where it does not run on."""
-        by_source: dict[str, list[Piece]] = {}
-        for piece in pieces:
-            by_source.setdefault(piece.corr.source_id, []).append(piece)
-        for source, used in by_source.items():
+        for source, used in _by_source(self.picture).items():
             for i in range(1, len(used)):
-                self._repeats(source, used[:i], used[i], what)
-                self._jump(source, used[:i], used[i], what)
+                self._repeats(source, used[:i], used[i], "picture")
+                self._jump(source, used[:i], used[i - 1], used[i], "picture")
 
-    def _repeats(self, source: str, earlier: list[Piece], piece: Piece, what: str) -> None:
+    def _sound_order(self) -> None:
+        """The same for sound that stands alone: over unknown picture, or over picture from elsewhere.
+
+        Sound that merely accompanies its own picture is left to the picture, which has reported it already.
+        """
+        for source, used in _by_source(self.sound).items():
+            accompanying: list[Piece] = []
+            alone: list[Piece] = []
+            for sound in used:
+                own = self._alone(sound)
+                for start, end in _subtract(sound.span, own):
+                    piece = replace(sound, start=start, end=end)
+                    # The picture cannot know what was heard without it earlier.
+                    told = _union(p.ref_span for p in accompanying)
+                    self._repeats(source, alone, piece, "sound", told)
+                    accompanying.append(piece)
+                for start, end in own:
+                    piece = replace(sound, start=start, end=end)
+                    earlier = [p for p in (*accompanying, *alone) if p.start < start]
+                    self._repeats(source, earlier, piece, "sound")
+                    if alone:
+                        self._jump(source, earlier, alone[-1], piece, "sound")
+                    alone.append(piece)
+
+    def _alone(self, sound: Piece) -> list[Span]:
+        foreign = [span for other, span, _ in self.swaps if other is sound]
+        unseen = [
+            (a, b)
+            for a, b in _subtract(sound.span, _union(p.span for p in self.picture))
+            if b - a >= MIN_SWAP or (a, b) == sound.span
+        ]
+        return _union([*foreign, *unseen])
+
+    def _repeats(
+        self, source: str, earlier: list[Piece], piece: Piece, what: str, told: Iterable[Span] = ()
+    ) -> None:
+        """Report what `piece` uses again, except the (sorted, disjoint) source spans already `told`."""
         start, end = piece.ref_span
-        for shown in _union(p.ref_span for p in earlier):
+        told = list(told)
+        for shown in [s for span in _union(p.ref_span for p in earlier) for s in _subtract(span, told)]:
             a, b = max(shown[0], start), min(shown[1], end)
             if b - a < MIN_JUMP:
                 continue
-            first = max(earlier, key=lambda p: _overlap(p.ref_span, (a, b)))
-            again = piece.start + (a - start) / piece.rate, piece.start + (b - start) / piece.rate
+            # The earlier use may be spread over several matches, and the claim rests on all of them.
+            uses = [
+                (p, max(p.ref_span[0], a), min(p.ref_span[1], b))
+                for p in earlier
+                if _overlap(p.ref_span, (a, b)) > 0
+            ]
             self._edit(
                 EditKind.REPEATED,
                 f"{what} {a:.2f}-{b:.2f}s of {source} was already used",
-                {"repeated_seconds": b - a, "first_use_starts_at": first.start},
-                [first, piece],
-                again,
+                {
+                    "repeated_seconds": b - a,
+                    "first_use_starts_at": min(p.when(c) for p, c, _ in uses),
+                    "earlier_uses": [
+                        {
+                            "correspondence": p.corr.id,
+                            "query_seconds": [round(p.when(c), 4), round(p.when(d), 4)],
+                            "reference_seconds": [round(c, 4), round(d, 4)],
+                        }
+                        for p, c, d in uses
+                    ],
+                },
+                [*(p for p, _, _ in uses), piece],
+                (piece.when(a), piece.when(b)),
                 source,
                 (a, b),
             )
 
-    def _jump(self, source: str, earlier: list[Piece], piece: Piece, what: str) -> None:
-        previous = earlier[-1]
+    def _told(self, kind: EditKind, source: str, cut: Span) -> list[EditOperation]:
+        """Picture edits of this source at the cut which the sound is about to report."""
+        return [
+            e
+            for e in self.edits
+            if e.kind is kind
+            and e.source_id == source
+            and e.query.start < cut[1] + SAME_CUT
+            # A reorder spans the whole clip after its cut; a removal only brackets the cut.
+            and (e.query.start if kind is EditKind.REORDERED else e.query.end) > cut[0] - SAME_CUT
+        ]
+
+    def _jump(self, source: str, earlier: list[Piece], previous: Piece, piece: Piece, what: str) -> None:
         left, resumed = previous.ref_span[1], piece.ref_span[0]
+        cut = previous.end, piece.start
         if resumed < previous.ref_span[0] - MIN_JUMP:
-            new = _subtract(piece.ref_span, _union(p.ref_span for p in earlier))
+            if what == "sound" and self._told(EditKind.REORDERED, source, cut):
+                return
+            new =_subtract(piece.ref_span, _union(p.ref_span for p in earlier))
             if sum(b - a for a, b in new) >= MIN_JUMP:  # otherwise it is only a repeat
                 self._edit(
                     EditKind.REORDERED,
@@ -367,8 +452,11 @@ class _Reconstruction:
         if unknown > EDGE + 1e-6:
             return
         # Not removed: whatever the submission shows or plays elsewhere.
-        kept = _union(p.ref_span for p in (*self.picture, *self.sound) if p.corr.source_id == source)
-        for a, b in _subtract((left, resumed), kept):
+        kept = [p.ref_span for p in (*self.picture, *self.sound) if p.corr.source_id == source]
+        if what == "sound":
+            told = self._told(EditKind.REMOVED, source, cut)
+            kept += [(e.reference.start, e.reference.end) for e in told]
+        for a, b in _subtract((left, resumed), _union(kept)):
             # Even a hole as small as the sampling error could hide a little of it.
             least = b - a - unknown * FASTEST
             if least < MIN_JUMP:
@@ -390,38 +478,29 @@ class _Reconstruction:
                 (a, b),
             )
 
-    def _swap(self, sound: Piece) -> None:
+    def _swap(self, sound: Piece, span: Span, shots: list[Piece]) -> None:
         """One edit per stretch of foreign sound, even when several shots play over it."""
-        stretches: list[tuple[Span, list[Piece]]] = []
-        for picture in self.picture:
-            for span in self._replaced(picture, sound):
-                if stretches and span[0] - stretches[-1][0][1] <= EPSILON:
-                    (start, _), shots = stretches[-1]
-                    stretches[-1] = ((start, span[1]), [*shots, picture])
-                else:
-                    stretches.append((span, [picture]))
         source = sound.corr.source_id
-        for span, shots in stretches:
-            heard = sound.ref(span[0]), sound.ref(span[1])
-            self._edit(
-                EditKind.AUDIO_REPLACED,
-                f"sound from {source} at {heard[0]:.2f}s plays over picture from elsewhere",
-                {
-                    "picture": [
-                        {
-                            "source_id": p.corr.source_id,
-                            "query_start": round(max(p.start, span[0]), 4),
-                            "picture_clock": round(p.ref(max(p.start, span[0])), 4),
-                            "sound_clock": round(sound.ref(max(p.start, span[0])), 4),
-                        }
-                        for p in shots
-                    ],
-                },
-                [*shots, sound],
-                span,
-                source,
-                heard,
-            )
+        heard = sound.ref(span[0]), sound.ref(span[1])
+        self._edit(
+            EditKind.AUDIO_REPLACED,
+            f"sound from {source} at {heard[0]:.2f}s plays over picture from elsewhere",
+            {
+                "picture": [
+                    {
+                        "source_id": p.corr.source_id,
+                        "query_start": round(max(p.start, span[0]), 4),
+                        "picture_clock": round(p.ref(max(p.start, span[0])), 4),
+                        "sound_clock": round(sound.ref(max(p.start, span[0])), 4),
+                    }
+                    for p in shots
+                ],
+            },
+            [*shots, sound],
+            span,
+            source,
+            heard,
+        )
 
 
 def reconstruct(

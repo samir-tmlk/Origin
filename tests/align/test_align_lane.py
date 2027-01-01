@@ -387,3 +387,210 @@ def test_two_minutes_against_half_an_hour_is_quick():
     print(f"{elapsed:.1f} s")
     assert elapsed < 30
     assert sum(c.modality is Modality.VISUAL for c in found) == len(cuts)
+
+
+# --- sound that recurs, and which asset a match came from ------------------------------------------
+
+
+def landmarks(asset_id, times, hashes):
+    return Fingerprint(
+        asset_id=asset_id, modality=Modality.AUDIO, times=[float(t) for t in times], hashes=list(hashes)
+    )
+
+
+@pytest.mark.parametrize("spacing", [0.25, 2, 3.5, 4, 10])
+@pytest.mark.parametrize("together", [1, 3, 10])
+@pytest.mark.parametrize("longer", [0, 5])
+def test_returning_sound_is_not_attributed(spacing, together, longer):
+    """One beep, or one chord of landmarks, over and over: no offset is special, however far apart."""
+
+    def beeps(asset_id, count):
+        times = np.repeat(np.arange(count) * spacing, together)
+        return landmarks(asset_id, times, [f"beep{i % together}" for i in range(len(times))])
+
+    assert Aligner().align([beeps("q", 20)], "s", [beeps("r", 20 + longer)]) == ([], [])
+
+
+def test_returning_sound_does_not_hide_unique_landmarks():
+    unique, beeps = np.arange(0, 40, 0.5), np.arange(0, 40, 4)
+    hashes = [f"u{t}" for t in unique] + ["beep"] * len(beeps)
+    times = [*unique, *beeps]
+    found, evidence = Aligner().align([landmarks("q", times, hashes)], "s", [landmarks("r", times, hashes)])
+    assert len(found) == 1
+    assert near(found[0].query, 0, 40)
+    assert near(found[0].reference, 0, 40)
+    assert evidence[0].data["informative_samples"] == len(unique)
+
+
+def test_rare_beep_is_not_attributed():
+    beeps = landmarks("r", np.arange(20) * 90, ["beep"] * 20)
+    assert Aligner().align([beeps], "s", [beeps]) == ([], [])
+
+
+def test_long_sound_survives_chance_recurrence():
+    """Twenty minutes of landmarks from a small hash space: most hashes occur elsewhere too."""
+    rng = np.random.default_rng(3)
+    times = np.sort(rng.uniform(0, 1200, 24_000))
+    sound = landmarks("r", times, [str(h) for h in rng.integers(0, 1 << 13, len(times))])
+    found, _ = Aligner().align([sound], "s", [sound])
+    assert len(found) == 1
+    assert near(found[0].query, 0, 1200)
+    assert near(found[0].reference, 0, 1200)
+
+
+def test_repeated_query_landmarks_count_once():
+    """Ten query copies of each of two reference landmarks are two observations, not twenty."""
+    query = landmarks("q", [*np.linspace(0, 0.09, 10), *np.linspace(1, 1.09, 10)], ["a"] * 10 + ["b"] * 10)
+    assert Aligner().align([query], "s", [landmarks("r", [0, 1, 30], ["a", "b", "c"])]) == ([], [])
+
+
+@pytest.mark.parametrize("modality", list(Modality))
+@pytest.mark.parametrize("matching_first", [True, False])
+def test_evidence_names_the_assets_that_matched(modality, matching_first):
+    def pair(names, seeds):
+        prints = [
+            f
+            for name, seed in zip(names, seeds, strict=True)
+            for f in Footage(seed, 30).fingerprints(name)
+            if f.modality is modality
+        ]
+        return prints if matching_first else prints[::-1]
+
+    query = pair(["matching_query", "unrelated_query"], [50, 52])
+    reference = pair(["matching_reference", "unrelated_reference"], [50, 51])
+    found, evidence = Aligner().align(query, "s", reference)
+    assert len(found) == 1
+    assert evidence[0].data["query_asset_id"] == "matching_query"
+    assert evidence[0].data["reference_asset_id"] == "matching_reference"
+
+
+# --- sound on its own clock ------------------------------------------------------------------------
+
+
+def test_clip_heard_twice_over_unrelated_picture_is_a_repeat():
+    timeline, _ = rebuild(
+        10,
+        match("v", "city", (0, 10), (40, 50)),
+        match("s1", "talk", (0, 5), (20, 25), Modality.AUDIO),
+        match("s2", "talk", (5, 10), (20, 25), Modality.AUDIO),
+    )
+    assert sorted(kinds(timeline)) == ["audio_replaced", "audio_replaced", "repeated"]
+    repeat = next(e for e in timeline.edits if e.kind is EditKind.REPEATED)
+    assert near(repeat.query, 5, 10, 1e-6)
+    assert near(repeat.reference, 20, 25, 1e-6)
+    assert {"ev_s1", "ev_s2"} <= set(repeat.evidence_ids)
+
+
+@pytest.mark.parametrize("foreign_first", [True, False])
+def test_sound_heard_once_with_and_once_without_its_picture_is_a_repeat(foreign_first):
+    own, foreign = ((5, 10), (0, 5)) if foreign_first else ((0, 5), (5, 10))
+    timeline, _ = rebuild(
+        10,
+        match("v1", "talk", own, (20, 25)),
+        match("v2", "city", foreign, (40, 45)),
+        match("s1", "talk", (0, 5), (20, 25), Modality.AUDIO),
+        match("s2", "talk", (5, 10), (20, 25), Modality.AUDIO),
+    )
+    assert sorted(kinds(timeline)) == ["audio_replaced", "repeated"]
+    assert near(next(e for e in timeline.edits if e.kind is EditKind.REPEATED).query, 5, 10, 1e-6)
+
+
+def test_cuts_in_sound_over_unrelated_picture():
+    timeline, _ = rebuild(
+        24,
+        match("v", "city", (0, 24), (40, 64)),
+        match("s1", "talk", (0, 8), (20, 28), Modality.AUDIO),
+        match("s2", "talk", (8, 16), (35, 43), Modality.AUDIO),
+        match("s3", "talk", (16, 24), (5, 13), Modality.AUDIO),
+    )
+    edits = [e for e in timeline.edits if e.kind is not EditKind.AUDIO_REPLACED]
+    assert [e.kind for e in edits] == [EditKind.REMOVED, EditKind.REORDERED]
+    assert near(edits[0].reference, 28, 35, 1e-6)
+    assert near(edits[1].query, 16, 24, 1e-6)
+
+
+@pytest.mark.parametrize(
+    ("first", "second", "expected"),
+    [
+        ((0, 8), (0, 8), EditKind.REPEATED),
+        ((0, 8), (20, 28), EditKind.REMOVED),
+        ((20, 28), (0, 8), EditKind.REORDERED),
+    ],
+)
+def test_picture_and_its_own_sound_report_an_edit_once(first, second, expected):
+    found = []
+    for modality in Modality:
+        found.append(match(f"{modality}1", "a", (0, 8), first, modality))
+        found.append(match(f"{modality}2", "a", (8, 16), second, modality))
+    timeline, _ = rebuild(16, *found)
+    assert kinds(timeline) == [expected]
+
+
+@pytest.mark.parametrize(("resumed", "expected"), [(5, EditKind.REORDERED), (50, EditKind.REMOVED)])
+def test_cut_seen_in_picture_is_not_reported_again_between_cutaways(resumed, expected):
+    """The sound runs on under two cutaways; the cut between them shows in picture and sound alike."""
+    timeline, _ = rebuild(
+        20,
+        match("b1", "city", (0, 5), (0, 5)),
+        match("v1", "talk", (5, 10), (25, 30)),
+        match("v2", "talk", (10, 15), (resumed, resumed + 5)),
+        match("b2", "town", (15, 20), (5, 10)),
+        match("s1", "talk", (0, 10), (20, 30), Modality.AUDIO),
+        match("s2", "talk", (10, 20), (resumed, resumed + 10), Modality.AUDIO),
+    )
+    assert [k for k in kinds(timeline) if k is not EditKind.AUDIO_REPLACED] == [expected]
+
+
+@pytest.mark.parametrize("seed", range(8))
+def test_sound_that_belongs_to_its_picture_adds_no_edits(seed):
+    """Measured boundaries of picture and sound differ a little; that must not turn into edits."""
+    rng = np.random.default_rng(seed)
+    footage = {name: Footage(300 + int(name), 60) for name in ("0", "1")}
+    cuts = [
+        Cut(str(rng.integers(2)), float(rng.uniform(0, 50)), float(rng.uniform(3, 9))) for _ in range(6)
+    ]
+    asset, query = montage(footage, cuts, seed)
+    aligner = Aligner()
+    found = [c for name in footage for c in aligner.align(query, name, footage[name].fingerprints(name))[0]]
+    assert {c.modality for c in found} == set(Modality)
+    both, _ = aligner.reconstruct(asset, found)
+    picture, _ = aligner.reconstruct(asset, [c for c in found if c.modality is Modality.VISUAL])
+    assert kinds(both) == kinds(picture)
+
+
+def test_foreign_sound_under_fast_cutting_is_one_swap():
+    """No single shot lasts the minimum, but the sound disagrees with all of them."""
+    shots = [
+        match(f"v{i}", f"s{i}", (i * 0.75, (i + 1) * 0.75), (10, 10.75), score=0.95) for i in range(8)
+    ]
+    timeline, _ = rebuild(6, *shots, match("m", "music", (0, 6), (30, 36), Modality.AUDIO))
+    assert kinds(timeline) == [EditKind.AUDIO_REPLACED]
+    assert near(timeline.edits[0].query, 0, 6, 1e-6)
+    assert {"ev_m", *(f"ev_v{i}" for i in range(8))} <= set(timeline.edits[0].evidence_ids)
+
+
+def test_short_sound_overlap_at_a_cut_is_still_not_a_swap():
+    timeline, _ = rebuild(
+        10,
+        match("v1", "a", (0, 5), (0, 5)),
+        match("v2", "b", (5, 10), (0, 5)),
+        match("s1", "a", (0, 5.6), (0, 5.6), Modality.AUDIO),
+        match("s2", "b", (5.6, 10), (0.6, 5), Modality.AUDIO),
+    )
+    assert timeline.edits == []
+
+
+@pytest.mark.parametrize("modality", list(Modality))
+def test_repeat_cites_every_earlier_match_it_rests_on(modality):
+    timeline, evidence = rebuild(
+        12,
+        match("first", "a", (0, 3), (10, 13), modality),
+        match("second", "a", (3, 6), (13, 16), modality),
+        match("again", "a", (6, 12), (10, 16), modality),
+    )
+    assert kinds(timeline) == [EditKind.REPEATED]
+    assert near(timeline.edits[0].reference, 10, 16, 1e-6)
+    assert {"ev_first", "ev_second", "ev_again"} <= set(timeline.edits[0].evidence_ids)
+    data = evidence[0].data
+    assert data["repeated_seconds"] == 6
+    assert [u["reference_seconds"] for u in data["earlier_uses"]] == [[10, 13], [13, 16]]

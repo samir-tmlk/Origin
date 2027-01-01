@@ -48,13 +48,12 @@ class Aligner:
             queries = [f for f in query if f.modality is modality and f.times]
             references = [f for f in reference if f.modality is modality and f.times]
             # Mirroring the query is enough; a mirrored reference would only repeat the comparison.
-            references = [f for f in references if not f.mirrored] or references
+            upright = {f.asset_id for f in references if not f.mirrored}
+            references = [f for f in references if not (f.mirrored and f.asset_id in upright)]
             if not queries or not references:
                 continue
             for segment in find_segments([track_type(q, r) for q in queries for r in references]):
-                item, proof = _describe(
-                    segment, modality, source_id, queries[0].asset_id, references[0].asset_id
-                )
+                item, proof = _describe(segment, modality, source_id)
                 correspondences.append(item)
                 evidence.append(proof)
         return correspondences, evidence
@@ -66,17 +65,15 @@ class Aligner:
         return reconstruct(query, correspondences, measured)
 
 
-def _describe(
-    segment: Segment, modality: Modality, source_id: str, query_asset: str, reference_asset: str
-) -> tuple[Correspondence, Evidence]:
+def _describe(segment: Segment, modality: Modality, source_id: str) -> tuple[Correspondence, Evidence]:
     (q0, q1), (r0, r1) = segment.query, segment.reference
     score = round(min(max(segment.measurement.score, 0.0), 1.0), 4)
     speed = round(segment.line.speed, 4)
     numbers = segment.measurement.data
     data = {
         "modality": modality.value,
-        "query_asset_id": query_asset,
-        "reference_asset_id": reference_asset,
+        "query_asset_id": segment.query_asset,
+        "reference_asset_id": segment.reference_asset,
         "query_seconds": [round(q0, 4), round(q1, 4)],
         "reference_seconds": [round(r0, 4), round(r1, 4)],
         "speed": speed,

@@ -30,6 +30,8 @@ Run = tuple[Line, float, float]  # a line, and the first and last query time it 
 @dataclass(frozen=True)
 class Segment:
     line: Line
+    query_asset: str
+    reference_asset: str
     mirrored: bool
     query: tuple[float, float]
     reference: tuple[float, float]
@@ -296,4 +298,13 @@ def _segment(track: Track, line: Line, first: float, last: float, following: flo
     ref_end = min(line.at(end), float(track.ref_times[-1]) + track.ref_dt)
     if ref_end <= ref_start:
         return None
-    return Segment(line, track.mirrored, (first, end), (ref_start, ref_end), track.dt, measurement)
+    return Segment(
+        line=line,
+        query_asset=track.query_asset,
+        reference_asset=track.reference_asset,
+        mirrored=track.mirrored,
+        query=(first, end),
+        reference=(ref_start, ref_end),
+        boundary_uncertainty=track.dt,
+        measurement=measurement,
+    )
