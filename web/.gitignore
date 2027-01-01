@@ -1,0 +1,3 @@
+.conductor/
+*.tsbuildinfo
+next-env.d.ts

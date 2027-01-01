@@ -1,0 +1,448 @@
+{
+  "events": [
+    {
+      "seq": 0,
+      "investigation_id": "inv_0e822b1f99b0410f9a4fb0057312b8db",
+      "kind": "stage",
+      "payload": {
+        "investigation": {
+          "id": "inv_0e822b1f99b0410f9a4fb0057312b8db",
+          "submission": {
+            "id": "sub",
+            "path": "fixture/montage.mp4",
+            "duration": 20,
+            "sha256": "fixture",
+            "has_audio": true,
+            "width": null,
+            "height": null,
+            "fps": null
+          },
+          "state": "queued",
+          "created_at": "2027-01-01T23:48:16.064334Z"
+        },
+        "fixture": true
+      },
+      "at": "2027-01-01T23:48:16.064374Z"
+    },
+    {
+      "seq": 1,
+      "investigation_id": "inv_0e822b1f99b0410f9a4fb0057312b8db",
+      "kind": "stage",
+      "payload": {
+        "state": "running"
+      },
+      "at": "2027-01-01T23:48:16.065600Z"
+    },
+    {
+      "seq": 2,
+      "investigation_id": "inv_0e822b1f99b0410f9a4fb0057312b8db",
+      "kind": "source",
+      "payload": {
+        "id": "src_a",
+        "connector": "corpus",
+        "url": null,
+        "title": "FIXTURE source, not a real result",
+        "publisher": null,
+        "published_at": null,
+        "published_at_basis": null,
+        "first_observed_at": "2027-01-01T00:00:00Z",
+        "licence": null,
+        "asset_id": "asset_a"
+      },
+      "at": "2027-01-01T23:48:16.066313Z"
+    },
+    {
+      "seq": 3,
+      "investigation_id": "inv_0e822b1f99b0410f9a4fb0057312b8db",
+      "kind": "evidence",
+      "payload": {
+        "id": "e1",
+        "tier": "measured",
+        "producer": "aligner",
+        "summary": "FIXTURE alignment 1",
+        "data": {},
+        "created_at": "2027-01-01T00:00:00Z"
+      },
+      "at": "2027-01-01T23:48:16.067141Z"
+    },
+    {
+      "seq": 4,
+      "investigation_id": "inv_0e822b1f99b0410f9a4fb0057312b8db",
+      "kind": "evidence",
+      "payload": {
+        "id": "e2",
+        "tier": "measured",
+        "producer": "aligner",
+        "summary": "FIXTURE alignment 2",
+        "data": {},
+        "created_at": "2027-01-01T00:00:00Z"
+      },
+      "at": "2027-01-01T23:48:16.067814Z"
+    },
+    {
+      "seq": 5,
+      "investigation_id": "inv_0e822b1f99b0410f9a4fb0057312b8db",
+      "kind": "correspondence",
+      "payload": {
+        "id": "c1",
+        "source_id": "src_a",
+        "modality": "visual",
+        "query": {
+          "start": 0,
+          "end": 7
+        },
+        "reference": {
+          "start": 40,
+          "end": 47
+        },
+        "speed": 1,
+        "mirrored": false,
+        "score": 0.9,
+        "evidence_ids": [
+          "e1"
+        ]
+      },
+      "at": "2027-01-01T23:48:16.068493Z"
+    },
+    {
+      "seq": 6,
+      "investigation_id": "inv_0e822b1f99b0410f9a4fb0057312b8db",
+      "kind": "correspondence",
+      "payload": {
+        "id": "c2",
+        "source_id": "src_a",
+        "modality": "visual",
+        "query": {
+          "start": 7,
+          "end": 14
+        },
+        "reference": {
+          "start": 12,
+          "end": 19
+        },
+        "speed": 1,
+        "mirrored": false,
+        "score": 0.9,
+        "evidence_ids": [
+          "e2"
+        ]
+      },
+      "at": "2027-01-01T23:48:16.069191Z"
+    },
+    {
+      "seq": 7,
+      "investigation_id": "inv_0e822b1f99b0410f9a4fb0057312b8db",
+      "kind": "timeline",
+      "payload": {
+        "submission_asset_id": "sub",
+        "duration": 20,
+        "blocks": [
+          {
+            "query": {
+              "start": 0,
+              "end": 7
+            },
+            "source_id": "src_a",
+            "reference": {
+              "start": 40,
+              "end": 47
+            },
+            "audio_source_id": "src_a",
+            "audio_reference": {
+              "start": 40,
+              "end": 47
+            },
+            "correspondence_ids": [
+              "c1"
+            ]
+          },
+          {
+            "query": {
+              "start": 7,
+              "end": 14
+            },
+            "source_id": "src_a",
+            "reference": {
+              "start": 12,
+              "end": 19
+            },
+            "audio_source_id": null,
+            "audio_reference": null,
+            "correspondence_ids": [
+              "c2"
+            ]
+          },
+          {
+            "query": {
+              "start": 14,
+              "end": 20
+            },
+            "source_id": null,
+            "reference": null,
+            "audio_source_id": null,
+            "audio_reference": null,
+            "correspondence_ids": []
+          }
+        ],
+        "edits": [
+          {
+            "kind": "reordered",
+            "query": {
+              "start": 7,
+              "end": 14
+            },
+            "source_id": "src_a",
+            "reference": {
+              "start": 12,
+              "end": 19
+            },
+            "evidence_ids": [
+              "e1",
+              "e2"
+            ]
+          },
+          {
+            "kind": "removed",
+            "query": null,
+            "source_id": "src_a",
+            "reference": {
+              "start": 19,
+              "end": 40
+            },
+            "evidence_ids": [
+              "e1",
+              "e2"
+            ]
+          }
+        ]
+      },
+      "at": "2027-01-01T23:48:16.070397Z"
+    },
+    {
+      "seq": 8,
+      "investigation_id": "inv_0e822b1f99b0410f9a4fb0057312b8db",
+      "kind": "finding",
+      "payload": {
+        "id": "f1",
+        "statement": "FIXTURE: two passages of one source appear in reverse order.",
+        "status": "supported",
+        "evidence_ids": [
+          "e1",
+          "e2"
+        ],
+        "interpretation": false,
+        "supersedes": null
+      },
+      "at": "2027-01-01T23:48:16.071416Z"
+    },
+    {
+      "seq": 9,
+      "investigation_id": "inv_0e822b1f99b0410f9a4fb0057312b8db",
+      "kind": "stage",
+      "payload": {
+        "state": "complete",
+        "searched_scope": [
+          "fixture corpus"
+        ],
+        "unresolved": [
+          "No source found for 14-20 s."
+        ],
+        "stop_reason": "fixture"
+      },
+      "at": "2027-01-01T23:48:16.072209Z"
+    }
+  ],
+  "report": {
+    "investigation": {
+      "id": "inv_0e822b1f99b0410f9a4fb0057312b8db",
+      "submission": {
+        "id": "sub",
+        "path": "fixture/montage.mp4",
+        "duration": 20,
+        "sha256": "fixture",
+        "has_audio": true,
+        "width": null,
+        "height": null,
+        "fps": null
+      },
+      "state": "complete",
+      "created_at": "2027-01-01T23:48:16.064334Z"
+    },
+    "timeline": {
+      "submission_asset_id": "sub",
+      "duration": 20,
+      "blocks": [
+        {
+          "query": {
+            "start": 0,
+            "end": 7
+          },
+          "source_id": "src_a",
+          "reference": {
+            "start": 40,
+            "end": 47
+          },
+          "audio_source_id": "src_a",
+          "audio_reference": {
+            "start": 40,
+            "end": 47
+          },
+          "correspondence_ids": [
+            "c1"
+          ]
+        },
+        {
+          "query": {
+            "start": 7,
+            "end": 14
+          },
+          "source_id": "src_a",
+          "reference": {
+            "start": 12,
+            "end": 19
+          },
+          "audio_source_id": null,
+          "audio_reference": null,
+          "correspondence_ids": [
+            "c2"
+          ]
+        },
+        {
+          "query": {
+            "start": 14,
+            "end": 20
+          },
+          "source_id": null,
+          "reference": null,
+          "audio_source_id": null,
+          "audio_reference": null,
+          "correspondence_ids": []
+        }
+      ],
+      "edits": [
+        {
+          "kind": "reordered",
+          "query": {
+            "start": 7,
+            "end": 14
+          },
+          "source_id": "src_a",
+          "reference": {
+            "start": 12,
+            "end": 19
+          },
+          "evidence_ids": [
+            "e1",
+            "e2"
+          ]
+        },
+        {
+          "kind": "removed",
+          "query": null,
+          "source_id": "src_a",
+          "reference": {
+            "start": 19,
+            "end": 40
+          },
+          "evidence_ids": [
+            "e1",
+            "e2"
+          ]
+        }
+      ]
+    },
+    "sources": [
+      {
+        "id": "src_a",
+        "connector": "corpus",
+        "url": null,
+        "title": "FIXTURE source, not a real result",
+        "publisher": null,
+        "published_at": null,
+        "published_at_basis": null,
+        "first_observed_at": "2027-01-01T00:00:00Z",
+        "licence": null,
+        "asset_id": "asset_a"
+      }
+    ],
+    "correspondences": [
+      {
+        "id": "c1",
+        "source_id": "src_a",
+        "modality": "visual",
+        "query": {
+          "start": 0,
+          "end": 7
+        },
+        "reference": {
+          "start": 40,
+          "end": 47
+        },
+        "speed": 1,
+        "mirrored": false,
+        "score": 0.9,
+        "evidence_ids": [
+          "e1"
+        ]
+      },
+      {
+        "id": "c2",
+        "source_id": "src_a",
+        "modality": "visual",
+        "query": {
+          "start": 7,
+          "end": 14
+        },
+        "reference": {
+          "start": 12,
+          "end": 19
+        },
+        "speed": 1,
+        "mirrored": false,
+        "score": 0.9,
+        "evidence_ids": [
+          "e2"
+        ]
+      }
+    ],
+    "evidence": [
+      {
+        "id": "e1",
+        "tier": "measured",
+        "producer": "aligner",
+        "summary": "FIXTURE alignment 1",
+        "data": {},
+        "created_at": "2027-01-01T00:00:00Z"
+      },
+      {
+        "id": "e2",
+        "tier": "measured",
+        "producer": "aligner",
+        "summary": "FIXTURE alignment 2",
+        "data": {},
+        "created_at": "2027-01-01T00:00:00Z"
+      }
+    ],
+    "findings": [
+      {
+        "id": "f1",
+        "statement": "FIXTURE: two passages of one source appear in reverse order.",
+        "status": "supported",
+        "evidence_ids": [
+          "e1",
+          "e2"
+        ],
+        "interpretation": false,
+        "supersedes": null
+      }
+    ],
+    "edges": [],
+    "searched_scope": [
+      "fixture corpus"
+    ],
+    "unresolved": [
+      "No source found for 14-20 s."
+    ],
+    "stop_reason": "fixture"
+  }
+}
