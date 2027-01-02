@@ -131,5 +131,21 @@ def read_sound(path: Path, duration: float) -> np.ndarray:
     return np.frombuffer(done.stdout, "<i2").astype(np.float32) / 32768
 
 
+def cut(path: Path, start: float, end: float, out: Path) -> None:
+    """Write these seconds of a file as a small MP4, for a model that samples about one frame per second."""
+    command = [
+        "ffmpeg", "-nostdin", "-v", "error", "-y", *_INPUT, "-ss", f"{start:.6f}", "-i", f"file:{path}",
+        "-t", f"{end - start:.6f}", "-map", "0:V:0", "-map", "0:a:0?",
+        "-vf", "scale='min(640,iw)':'min(640,ih)':force_original_aspect_ratio=decrease:force_divisible_by=2",
+        "-c:v", "libx264", "-preset", "veryfast", "-pix_fmt", "yuv420p", "-c:a", "aac", "-ac", "1",
+        "-movflags", "+faststart", f"file:{out}",
+    ]  # fmt: skip
+    done = subprocess.run(
+        command, stdin=subprocess.DEVNULL, capture_output=True, timeout=60 + 4 * (end - start), check=False
+    )
+    if done.returncode:
+        raise RuntimeError(f"ffmpeg could not cut {path.name} (exit {done.returncode}): {_tail(done.stderr)}")
+
+
 def _tail(message: bytes) -> str:
     return message.decode(errors="replace").strip()[-500:] or "no error message"

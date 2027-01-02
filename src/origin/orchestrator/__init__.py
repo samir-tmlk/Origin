@@ -1,7 +1,6 @@
-"""Offline decompilation against an explicitly supplied local corpus."""
+"""Decompilation against an explicitly supplied local corpus, then interpretation of what was measured."""
 
-import hashlib
-import json
+import os
 from collections.abc import Callable
 from datetime import UTC, datetime
 from functools import lru_cache
@@ -36,8 +35,10 @@ from origin.contracts import (
 from origin.fingerprint import Fingerprinter, Index
 from origin.media import Media
 
-from .decode import FPS, Stills, read_sound, read_stills
+from .decode import FPS, Stills, cut, read_sound, read_stills
 from .framing import Framing, Part, clock, measure, parts
+from .ids import content_id
+from .interpret import Interpretation, Roles, interpret, not_interpreted
 from .sound import Reach, Spectrum, reach
 
 SAME_PICTURE_BITS = 48  # of 256; frame hashes this close show the same picture, unrelated ones differ in about 128
@@ -108,10 +109,6 @@ def _submission_stills(asset: MediaAsset) -> Stills:
     return Stills(np.array([time for time, _ in sampled]), lambda i: sampled[i][1])
 
 
-def _content_id(prefix: str, *parts: object) -> str:
-    return f"{prefix}_{hashlib.sha256(json.dumps(parts).encode()).hexdigest()[:16]}"
-
-
 def _source_interval(start: float, end: float, lead: Correspondence) -> Interval:
     """Where the source is, by the clock of `lead`, over this stretch of the submission."""
     at = clock(lead)
@@ -142,7 +139,7 @@ def _framing_evidence(
         "mean_correlation_half_a_second_away": round(framing.correlation_beside, 4),
     }
     return Evidence(
-        id=_content_id("ev", source.id, data),
+        id=content_id("ev", source.id, data),
         tier=Tier.MEASURED,
         producer="orchestrator",
         summary=(
@@ -163,7 +160,7 @@ def _extended(
     match: Correspondence, found: Reach, source: Source, submission: MediaAsset
 ) -> tuple[Correspondence, Evidence]:
     """The sound match with its measured ends, citing both the landmarks and the comparison beyond them."""
-    match_id = _content_id("corr", match.id, found.start, found.end)
+    match_id = content_id("corr", match.id, found.start, found.end)
     place = _source_interval(found.start, found.end, match)
     data = {
         "query_asset_id": submission.id,
@@ -177,7 +174,7 @@ def _extended(
         "mean_correlation_nearby": round(found.likeness_nearby, 4),
     }
     proof = Evidence(
-        id=_content_id("ev", source.id, data),
+        id=content_id("ev", source.id, data),
         tier=Tier.MEASURED,
         producer="orchestrator",
         summary=(
@@ -251,7 +248,7 @@ def _narrowed(
     match: Correspondence, part: Part, unverified: list[float], source: Source, submission: MediaAsset
 ) -> tuple[Correspondence, Evidence]:
     """One part of an interrupted picture match, citing the match and the comparison that interrupted it."""
-    match_id = _content_id("corr", match.id, part.start, part.end)
+    match_id = content_id("corr", match.id, part.start, part.end)
     place = _source_interval(part.start, part.end, match)
     data = {
         "query_asset_id": submission.id,
@@ -264,7 +261,7 @@ def _narrowed(
         "unverified_query_seconds": [round(t, 4) for t in unverified],
     }
     proof = Evidence(
-        id=_content_id("ev", source.id, data),
+        id=content_id("ev", source.id, data),
         tier=Tier.MEASURED,
         producer="orchestrator",
         summary=(
@@ -341,7 +338,7 @@ def _reframed(
             if lead.modality is Modality.VISUAL:
                 match_id = lead.id
             elif framing.located and framing.end - framing.start >= 1.0:
-                match_id = _content_id("corr", lead.id, framing.start, framing.end, framing.mirrored)
+                match_id = content_id("corr", lead.id, framing.start, framing.end, framing.mirrored)
             else:
                 continue
             proof = _framing_evidence(framing, match_id, sources[lead.source_id], submission, lead)
@@ -449,13 +446,66 @@ def _search(
     return indexed, matched, catalog, matches, evidence
 
 
-def decompile(montage: Path, sources: dict[str, Path]) -> Report:
-    """Search only the supplied files. Invalid media aborts the investigation."""
+def _roles(
+    perceiver: ports.Perceiver | None, interpreter: ports.Interpreter | None, skeptic: ports.Skeptic | None
+) -> Roles | None:
+    """The given models, with Gemini in the place of any left out. None if that needs a key we do not have."""
+    if perceiver and interpreter and skeptic:
+        return Roles(perceiver, interpreter, skeptic)
+    if not os.environ.get("GEMINI_API_KEY", "").strip():
+        return None
+    # Imported here because measuring must work without the Gemini SDK.
+    from origin.perception import GeminiInterpreter, GeminiPerceiver, GeminiSkeptic
+
+    return Roles(
+        perceiver or GeminiPerceiver(), interpreter or GeminiInterpreter(), skeptic or GeminiSkeptic()
+    )
+
+
+def _interpreted(
+    submission: MediaAsset,
+    version: tuple[int, ...],
+    indexed: dict[str, _Indexed],
+    timeline: Timeline,
+    evidence: list[Evidence],
+    roles: Roles | None,
+) -> Interpretation:
+    if roles is None:
+        return not_interpreted(timeline, "GEMINI_API_KEY is not set")
+
+    def passage(source_id: str, wanted: Interval, folder: Path) -> tuple[MediaAsset, Interval]:
+        source = indexed[source_id]
+        held = Interval(start=wanted.start, end=min(wanted.end, source.duration))
+        clip = folder / "passage.mp4"
+        cut(source.path, held.start, held.end, clip)
+        _require_same_file(source)
+        return _media.ingest(clip), held
+
+    result = interpret(submission, timeline, evidence, roles, passage)
+    if _version(Path(submission.path)) != version:
+        return not_interpreted(timeline, "the submission changed while it was being watched", failed=True)
+    return result
+
+
+def decompile(
+    montage: Path,
+    sources: dict[str, Path],
+    *,
+    perceiver: ports.Perceiver | None = None,
+    interpreter: ports.Interpreter | None = None,
+    skeptic: ports.Skeptic | None = None,
+) -> Report:
+    """Search only the supplied files, then have the edits that were measured interpreted.
+
+    Invalid media aborts the investigation. Models left out are Gemini, if GEMINI_API_KEY is set. Without
+    it, or when a model fails, the measured report is returned and says what was not interpreted.
+    """
     started = datetime.now(UTC)
     montage = Path(montage).resolve()
     version = _version(montage)
     submission = _media.ingest(montage)
     aligner: ports.Aligner = Aligner()
+    indexed = {}
     catalog = []
     matches = []
     evidence = []
@@ -480,14 +530,23 @@ def decompile(montage: Path, sources: dict[str, Path]) -> Report:
     timeline.blocks = _without_sound_tails(timeline.blocks)
     timeline.edits.extend(_crops(timeline, matches, framed))
     timeline.edits.sort(key=lambda edit: edit.query.start)
+    evidence.extend(derived)
+    reading = _interpreted(
+        submission, version, indexed, timeline, evidence, _roles(perceiver, interpreter, skeptic)
+    )
     return Report(
         investigation=Investigation(
-            id=str(uuid4()), submission=submission, created_at=started, state="complete"
+            id=str(uuid4()),
+            submission=submission,
+            created_at=started,
+            state="partial" if reading.failed else "complete",
         ),
         timeline=timeline,
         sources=catalog,
         correspondences=matches,
-        evidence=evidence + derived,
+        evidence=evidence + reading.evidence,
+        findings=reading.findings,
         searched_scope=[f"Local corpus ({len(catalog)} sources)"],
+        unresolved=reading.unresolved,
         stop_reason="Local search complete",
     )

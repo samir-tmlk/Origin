@@ -1,0 +1,284 @@
+"""What the measured edits do to the meaning: Gemini watches, explains, and is challenged.
+
+The timeline is finished before this runs and nothing here can change it. Code picks what is watched and
+what is cited; an explanation is published only after the Skeptic has challenged it. Whatever could not be
+interpreted is listed with the reason, so a missing explanation never looks like a harmless edit.
+"""
+
+from collections.abc import Callable
+from dataclasses import dataclass, field
+from datetime import UTC, datetime
+from pathlib import Path
+from tempfile import TemporaryDirectory
+from typing import NamedTuple
+
+from origin.contracts import (
+    EditKind,
+    EditOperation,
+    Evidence,
+    Finding,
+    Interval,
+    MediaAsset,
+    Observation,
+    Status,
+    Tier,
+    Timeline,
+    ports,
+)
+
+from .ids import content_id
+
+MAX_EDITS = 8  # each takes up to three model calls
+CONTEXT = 5.0  # seconds around a passage that show what it stood next to
+NEAR = 1.0  # seconds by which the times a model gives may be off
+MAX_REASON = 300  # characters of an error repeated in the report
+
+_MEANING = {
+    EditKind.REMOVED: "removed passage",
+    EditKind.REORDERED: "reordered passage",
+    EditKind.AUDIO_REPLACED: "replaced sound",
+}
+
+# What a challenge may turn each status into. Nothing in it is a raise.
+_LOWER = {
+    Status.SUPPORTED: {Status.PARTIAL, Status.CONTRADICTED, Status.DISPUTED, Status.INSUFFICIENT},
+    Status.PARTIAL: {Status.CONTRADICTED, Status.DISPUTED, Status.INSUFFICIENT},
+    Status.CONTRADICTED: {Status.DISPUTED, Status.INSUFFICIENT},
+    Status.DISPUTED: {Status.INSUFFICIENT},
+    Status.INSUFFICIENT: set(),
+}
+
+# Writes this stretch of a source to a file in the folder. Returns the file and the stretch it holds.
+Passage = Callable[[str, Interval, Path], tuple[MediaAsset, Interval]]
+
+
+class Roles(NamedTuple):
+    perceiver: ports.Perceiver
+    interpreter: ports.Interpreter
+    skeptic: ports.Skeptic
+
+
+@dataclass
+class Interpretation:
+    findings: list[Finding] = field(default_factory=list)
+    evidence: list[Evidence] = field(default_factory=list)
+    unresolved: list[str] = field(default_factory=list)
+    failed: bool = False  # a component failed, as opposed to there being nothing to go on
+
+    def publish(self, finding: Finding, readings: list[Evidence]) -> None:
+        self.findings.append(finding)
+        known = {e.id for e in self.evidence}
+        self.evidence.extend(e for e in readings if e.id not in known)
+
+
+def not_interpreted(timeline: Timeline, reason: str, failed: bool = False) -> Interpretation:
+    """Every edit that would have been explained, and the subtitle check, with why there is none."""
+    unresolved = [_skipped(edit, reason) for edit in timeline.edits if edit.kind in _MEANING]
+    unresolved.append(f"Subtitles were not checked against speech: {reason}")
+    return Interpretation(unresolved=unresolved, failed=failed)
+
+
+def interpret(
+    submission: MediaAsset, timeline: Timeline, evidence: list[Evidence], roles: Roles, passage: Passage
+) -> Interpretation:
+    """A failing model call costs only the explanation that needed it."""
+    try:
+        submitted = roles.perceiver.observe(submission, submission.id)
+    except Exception as error:  # noqa: BLE001 - whatever a component raises, the measured report stands
+        return not_interpreted(timeline, f"watching the submission failed: {_reason(error)}", failed=True)
+
+    out = Interpretation()
+    edits = [edit for edit in timeline.edits if edit.kind in _MEANING]
+    for edit in edits[:MAX_EDITS]:
+        try:
+            compared = _against_original(edit, timeline)
+            source = _watch_source(compared, roles.perceiver, passage)
+            if not source:
+                out.unresolved.append(_skipped(edit, "the model reported nothing in the source passage"))
+                continue
+            near = [o for o in submitted if _gap(o.interval, edit.query) <= CONTEXT]
+            readings = [_reading(seen) for seen in (near, source) if seen]
+            measured = [e for e in evidence if e.id in edit.evidence_ids]
+            out.publish(_explained(compared, submitted, source, measured, readings, roles), readings)
+        except Exception as error:  # noqa: BLE001 - as above
+            out.unresolved.append(_skipped(edit, _reason(error)))
+            out.failed = True
+    for edit in edits[MAX_EDITS:]:
+        out.unresolved.append(_skipped(edit, f"only the first {MAX_EDITS} edits are sent to the model"))
+
+    if differing := _differing_subtitles(submitted):
+        reading = _reading(differing)
+        check = EditOperation(
+            kind=EditKind.SUBTITLE_MISMATCH, query=_span(differing), evidence_ids=[reading.id]
+        )
+        try:
+            out.publish(_explained(check, differing, [], [reading], [], roles), [reading])
+        except Exception as error:  # noqa: BLE001 - as above
+            where = f"{check.query.start:.2f}-{check.query.end:.2f}s"
+            out.unresolved.append(
+                f"Subtitles at {where} differ from the speech; this was not interpreted: {_reason(error)}"
+            )
+            out.failed = True
+    return out
+
+
+def _reason(error: Exception) -> str:
+    return " ".join(str(error).split())[:MAX_REASON] or type(error).__name__
+
+
+def _skipped(edit: EditOperation, reason: str) -> str:
+    place = f"{edit.source_id} {edit.reference.start:.2f}-{edit.reference.end:.2f}s"
+    return f"The {_MEANING[edit.kind]} at {edit.query.start:.2f}s ({place}) was not interpreted: {reason}"
+
+
+def _against_original(edit: EditOperation, timeline: Timeline) -> EditOperation:
+    """For replaced sound, the same edit seen from the picture's source, which has the sound it replaced.
+
+    The measured edit names where the new sound is from. The submission already plays that; what a viewer
+    misses is what was said with the picture. Where several shots play under it, the longest is compared.
+    """
+    if edit.kind is not EditKind.AUDIO_REPLACED:
+        return edit
+    shared = {
+        i: min(block.query.end, edit.query.end) - max(block.query.start, edit.query.start)
+        for i, block in enumerate(timeline.blocks)
+        if block.source_id is not None
+    }
+    longest = max(shared, key=shared.get, default=None)
+    if longest is None or shared[longest] <= 0:
+        raise ValueError("no attributed picture shows what the original sound was")
+    block = timeline.blocks[longest]
+    rate = (block.reference.end - block.reference.start) / (block.query.end - block.query.start)
+    start, end = max(block.query.start, edit.query.start), min(block.query.end, edit.query.end)
+    reference = Interval(
+        start=block.reference.start + (start - block.query.start) * rate,
+        end=block.reference.start + (end - block.query.start) * rate,
+    )
+    update = {"source_id": block.source_id, "query": Interval(start=start, end=end), "reference": reference}
+    return edit.model_copy(update=update)
+
+
+def _watch_source(edit: EditOperation, perceiver: ports.Perceiver, passage: Passage) -> list[Observation]:
+    """Observations of the source passage an edit is about, on the clock of the whole source.
+
+    Only that passage is shown to the model: for a removal nothing but what was left out, so that speech
+    beside it cannot be mistaken for it. An order needs its surroundings.
+    """
+    wanted = edit.reference
+    if edit.kind is EditKind.REORDERED:
+        wanted = Interval(start=max(wanted.start - CONTEXT, 0.0), end=wanted.end + CONTEXT)
+    with TemporaryDirectory(prefix="origin-passage-") as folder:
+        clip, held = passage(edit.source_id, wanted, Path(folder))
+        seen = perceiver.observe(clip, edit.source_id)
+    placed = []
+    for observation in seen:
+        # The file can run a frame longer than the passage.
+        start = held.start + observation.interval.start
+        end = min(held.start + observation.interval.end, held.end)
+        if end > start:
+            placed.append(observation.model_copy(update={"interval": Interval(start=start, end=end)}))
+    return placed
+
+
+def _explained(
+    edit: EditOperation,
+    submitted: list[Observation],
+    source: list[Observation],
+    evidence: list[Evidence],
+    readings: list[Evidence],
+    roles: Roles,
+) -> Finding:
+    """An explanation that has been challenged. Raises if either model oversteps its role."""
+    proposed = roles.interpreter.explain(edit, submitted, source, evidence)
+    if not set(proposed.evidence_ids) <= {e.id for e in evidence}:
+        raise ValueError("the explanation cites evidence that it was not given")
+    # The readings hold the words the explanation rests on. Without them the Skeptic could not check it.
+    cited = [*evidence, *readings]
+    finding = proposed.model_copy(
+        update={"evidence_ids": [e.id for e in cited], "interpretation": True, "supersedes": None}
+    )
+    verdict = roles.skeptic.challenge(finding, cited)
+    if verdict.status is not finding.status and verdict.status not in _LOWER[finding.status]:
+        raise ValueError("the challenge tried to raise the status of the explanation")
+    if not verdict.statement.startswith(finding.statement):
+        raise ValueError("the challenge rewrote the explanation")
+    return verdict.model_copy(update={"evidence_ids": finding.evidence_ids, "interpretation": True})
+
+
+def _reading(observations: list[Observation]) -> Evidence:
+    """What a model reported about one video, as evidence that the explanation can be checked against."""
+    first, span = observations[0], _span(observations)
+    data = {
+        "watched": first.asset_or_source_id,
+        "seconds": [round(span.start, 2), round(span.end, 2)],
+        "times_are_approximate": True,
+        "observations": [
+            {
+                "start": round(o.interval.start, 2),
+                "end": round(o.interval.end, 2),
+                "kind": o.kind,
+                "text": o.text,
+            }
+            for o in observations
+        ],
+    }
+    return Evidence(
+        id=content_id("ev", first.producer, data),
+        tier=Tier.OBSERVED,
+        producer=first.producer,
+        summary=(
+            f"{first.producer} watched {first.asset_or_source_id} and reported {len(observations)} "
+            f"observations at about {span.start:.1f}-{span.end:.1f}s"
+        ),
+        data=data,
+        created_at=datetime.now(UTC),
+    )
+
+
+def _span(observations: list[Observation]) -> Interval:
+    return Interval(
+        start=min(o.interval.start for o in observations), end=max(o.interval.end for o in observations)
+    )
+
+
+def _gap(a: Interval, b: Interval) -> float:
+    return max(0.0, a.start - b.end, b.start - a.end)
+
+
+def _words(observations: list[Observation], kind: str) -> list[str]:
+    """Wording without the punctuation around words. Signs, symbols and question marks can carry meaning."""
+    text = " ".join(o.text for o in observations if o.kind == kind)
+    words = (word.lstrip("\"'“”‘’([").rstrip("\"'“”‘’)].,!;:…") for word in text.casefold().split())
+    return [word for word in words if word]
+
+
+def _differing_subtitles(submitted: list[Observation]) -> list[Observation]:
+    """Speech and the subtitles shown with it, wherever the two are not worded the same.
+
+    Equal wording needs no model. Whether a difference matters, or is a fair translation, does.
+    """
+    groups: list[list[Observation]] = []
+    for observation in sorted(submitted, key=lambda o: (o.interval.start, o.interval.end)):
+        if observation.kind not in ("speech", "subtitle"):
+            continue
+        if groups and observation.interval.start < _span(groups[-1]).end:
+            groups[-1].append(observation)
+        else:
+            groups.append([observation])
+
+    paired: list[list[Observation]] = []
+    for group in groups:
+        # Rough times can put a subtitle just beside its speech.
+        before = {o.kind for o in paired[-1]} if paired else set()
+        kinds = {o.kind for o in group}
+        if len(before) == len(kinds) == 1 and before != kinds and _gap(_span(paired[-1]), _span(group)) <= NEAR:
+            paired[-1].extend(group)
+        else:
+            paired.append(group)
+    return [
+        o
+        for group in paired
+        if {o.kind for o in group} == {"speech", "subtitle"}
+        and _words(group, "speech") != _words(group, "subtitle")
+        for o in group
+    ]

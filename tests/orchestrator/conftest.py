@@ -59,6 +59,7 @@ def through_ledger(report):
         *(("evidence", e) for e in report.evidence),
         *(("correspondence", c) for c in report.correspondences),
         ("timeline", report.timeline),
+        *(("finding", f) for f in report.findings),
     ]
     events = [
         LedgerEvent(
