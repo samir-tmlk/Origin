@@ -8,7 +8,10 @@ import tempfile
 from dataclasses import dataclass
 from pathlib import Path
 
-LIMIT = re.compile(r"usage limit|rate.?limit|quota|\b429\b|resource.?exhausted|overloaded|hit your limit", re.IGNORECASE)
+LIMIT = re.compile(
+    r"usage limit|rate.?limit|quota|\b429\b|resource.?exhausted|overloaded|hit your[\w\s-]{0,20}limit",
+    re.IGNORECASE,
+)
 AUTH = re.compile(r"authentication (required|failed)|not logged in|please (sign|log) ?in|\b401\b", re.IGNORECASE)
 
 
