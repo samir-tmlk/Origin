@@ -9,8 +9,8 @@ to what the evidence can carry.
 import hashlib
 import json
 import re
+import unicodedata
 from dataclasses import dataclass
-from itertools import pairwise
 from typing import Literal
 
 from google.genai import types
@@ -43,12 +43,38 @@ _CEILING = {
 _AUDIO_KINDS = frozenset({"speech", "sound"})
 _SUBTITLE_COMPARE_KINDS = frozenset({"speech", "subtitle"})
 _CONTINUOUS_KINDS = frozenset({"speech", "subtitle"})
+_VERBATIM_KINDS = frozenset({"speech", "subtitle", "on_screen_text"})
 _VISUAL_KINDS = frozenset({"scene", "on_screen_text", "subtitle", "entity", "event"})
 
+# Paired quotation marks across ASCII, typographic, guillemet, CJK, and backtick styles.
+# Single-quote variants require non-word boundaries so contractions (don't) and possessives
+# (speaker's, viewers') are not mistaken for quotation marks.
 _QUOTED = re.compile(
-    r'["“]([^"“”]+)["”]'
-    r"|(?<!\w)['‘]([^'‘’]+(?:['’]\w[^'‘’]*)*)['’](?!\w)"
+    r'"([^"]+)"'
+    r"|“([^“”]+)”"
+    r"|“([^“”]+)“"
+    r"|”([^“”]+)”"
+    r"|„([^„“”]+)[“”]"
+    r"|‟([^‟“”]+)[“”]"
+    r"|«([^«»]+)»"
+    r"|»([^«»]+)«"
+    r"|‹([^‹›]+)›"
+    r"|›([^‹›]+)‹"
+    r"|「([^「」]+)」"
+    r"|『([^『』]+)』"
+    r"|｢([^｢｣]+)｣"
+    r"|《([^《》]+)》"
+    r"|〝([^〝〞〟]+)[〞〟]"
+    r"|＂([^＂]+)＂"
+    r"|″([^″]+)″"
+    r"|❝([^❝❞]+)❞"
+    r"|`([^`]+)`"
+    r"|＇([^＇]+)＇"
+    r"|(?<!\w)['‘‛]([^'‘’‛]+(?:['’]\w[^'‘’‛]*)*)['’](?!\w)"
+    r"|(?<!\w)‚([^‚‘’]+(?:['’]\w[^‚‘’]*)*)[‘’](?!\w)"
+    r"|(?<!\w)’([^’‘']+(?:['’]\w[^’‘']*)*)’(?!\w)"
 )
+_STRICT_QUOTE_CHARS = frozenset('"“”„‟«»‹›「」『』｢｣《》〝〞〟＂″❝❞`＇‘‚‛')
 _ELLIPSIS = re.compile(r"(?:\.\.\.|…)+")
 _NON_WORD = re.compile(r"[^\w]+")
 
@@ -97,7 +123,14 @@ _SUBTITLE_SCHEMA = object_schema(
             matches={"type": "boolean"},
         ),
     },
-    explanation={"type": "string"},
+    explanation={
+        "type": "string",
+        "description": (
+            "One to three plain sentences explaining whether the subtitles match the speech and what "
+            "any difference changes in meaning, without quotation marks (put all verbatim quotes only "
+            "in comparisons)."
+        ),
+    },
     status=enum_schema("supported", "partially_supported", "insufficient_evidence"),
 )
 
@@ -105,33 +138,36 @@ _TASK = """You explain what one edit to a video changes in its meaning. The edit
 do not question or extend the detection. You are given the edit, relevant observations from the submitted
 video, relevant observations from the source video, and the evidence for the edit.
 - reordered or repeated: say how the new order changes what is claimed or implied.
-- inserted: say what the inserted passage adds or changes, quoting only verbatim words from the inserted
-  submitted passage.
+- inserted: say what the inserted passage adds or changes, quoting only verbatim words from speech,
+  subtitle, or on_screen_text observations inside the inserted submitted passage.
 - other kinds: say what a viewer of the submitted video would understand differently.
-Answer in one to three plain sentences. Quote only verbatim words that appear in the provided observations,
-and do not use quotation marks for anything else. Do not judge motive or intent. If the edit changes nothing
-that matters, say so. Set status to how far the observations bear out your explanation: supported,
-partially_supported, or insufficient_evidence."""
+Answer in one to three plain sentences. Quote only verbatim words that appear in speech, subtitle, or
+on_screen_text observations (never place words from scene, sound, entity, or event descriptions inside
+quotation marks), and do not use quotation marks for anything else. Do not judge motive or intent. If the
+edit changes nothing that matters, say so. Set status to how far the observations bear out your
+explanation: supported, partially_supported, or insufficient_evidence."""
 
 _REMOVED_TASK = """You explain what one removed passage changes in a video's meaning. The edit has already
-been detected; do not question or extend the detection. You are given the edit, observations from the
+been detected; do not question or extend the detection. You are given the edit, observations contained in
 omitted_source_passage, optional nearby submitted_context, and the evidence for the edit.
 Say what the omitted passage adds, limits or reverses in one to three plain sentences. Quote only verbatim
-words that appear in omitted_source_passage, and do not place words from submitted_context inside quotation
-marks. Do not judge motive or intent. If the removal changes nothing that matters, say so. Set status to how
-far the omitted_source_passage observations bear out your explanation: supported, partially_supported, or
-insufficient_evidence."""
+words from speech, subtitle, or on_screen_text observations in omitted_source_passage (never quote scene,
+sound, entity, or event descriptions, and do not place words from submitted_context inside quotation
+marks). Do not judge motive or intent. If the removal changes nothing that matters, say so. Set status to
+how far the omitted_source_passage observations bear out your explanation: supported, partially_supported,
+or insufficient_evidence."""
 
 _SUBTITLE_TASK = """You compare subtitles with spoken words for one video edit. You are given the edit,
 temporally paired speech and subtitle observations in subtitle_pairs, and the evidence for the edit.
-For each relevant pair in subtitle_pairs, add an entry to comparisons with its pair_id, a verbatim
+For each relevant pair in subtitle_pairs, add one entry to comparisons with its pair_id, a verbatim
 speech_quote copied only from that pair's speech observations, a verbatim subtitle_quote copied only from
 that pair's subtitle observations, and matches (true if the subtitle matches the speech, false if it
 disagrees). Never mix quotes across different pairs or swap speech and subtitle quotes.
 In explanation, state in one to three plain sentences whether the subtitles match the speech and what any
-difference changes in meaning. Do not judge motive or intent. If subtitle_pairs is empty, return an empty
-comparisons list and set status to insufficient_evidence. Otherwise set status to how far the pairs bear out
-your explanation: supported, partially_supported, or insufficient_evidence."""
+difference changes in meaning. Put all verbatim quotes only in comparisons and do not use quotation marks
+in explanation. Do not judge motive or intent. If subtitle_pairs is empty, return an empty comparisons list
+and set status to insufficient_evidence. Otherwise set status to how far the pairs bear out your
+explanation: supported, partially_supported, or insufficient_evidence."""
 
 
 class GeminiInterpreter(GeminiRole):
@@ -215,7 +251,7 @@ class GeminiInterpreter(GeminiRole):
     ) -> tuple[str, Status, bool]:
         scoped_source = _filter_source(source, edit.source_id)
         omitted_source = (
-            _matching(scoped_source, edit.reference) if edit.reference is not None else []
+            _contained(scoped_source, edit.reference) if edit.reference is not None else []
         )
         submitted_context = (
             _matching(submitted, edit.query, margin=SAMPLING_SECONDS)
@@ -269,6 +305,14 @@ def _overlaps(a: Interval, b: Interval, margin: float = 0.0) -> bool:
     if margin == 0.0:
         return a.end > b.start and a.start < b.end
     return a.end >= b.start - margin and a.start <= b.end + margin
+
+
+def _contained_in(inner: Interval, outer: Interval, margin: float = EPSILON) -> bool:
+    return (
+        _overlaps(inner, outer, margin=0.0)
+        and inner.start >= outer.start - margin
+        and inner.end <= outer.end + margin
+    )
 
 
 def _interval_gap(a: Interval, b: Interval) -> float:
@@ -394,6 +438,20 @@ def _matching(
     ]
 
 
+def _contained(
+    observations: list[Observation],
+    target: Interval,
+    *,
+    kinds: frozenset[str] | None = None,
+    margin: float = EPSILON,
+) -> list[Observation]:
+    return [
+        o
+        for o in observations
+        if (kinds is None or o.kind in kinds) and _contained_in(o.interval, target, margin=margin)
+    ]
+
+
 def _select_relevant_observations(
     edit: EditOperation, submitted: list[Observation], source: list[Observation]
 ) -> tuple[list[Observation], list[Observation], list[Observation], list[Observation], bool]:
@@ -401,7 +459,7 @@ def _select_relevant_observations(
     scoped_source = _filter_source(source, edit.source_id)
 
     if edit.kind is EditKind.INSERTED:
-        inserted_sub = _matching(submitted, edit.query) if edit.query is not None else []
+        inserted_sub = _contained(submitted, edit.query) if edit.query is not None else []
         rel_src = (
             _matching(scoped_source, edit.reference, margin=SAMPLING_SECONDS)
             if edit.reference is not None
@@ -438,30 +496,21 @@ def _select_relevant_observations(
     return rel_sub, rel_src, rel_sub, rel_src, bool(sub_direct or src_direct)
 
 
-def _extract_quotes(text: str) -> list[str]:
-    return [match.group(1) or match.group(2) for match in _QUOTED.finditer(text)]
+def _match_text(match: re.Match[str]) -> str:
+    return next(group for group in match.groups() if group is not None)
 
 
-def _quotes_by_clause(text: str) -> list[list[str]]:
-    """Group quoted spans by sentence/clause without splitting inside quotation marks."""
-    matches = list(_QUOTED.finditer(text))
-    if not matches:
-        return []
-    groups: list[list[str]] = [[matches[0].group(1) or matches[0].group(2)]]
-    for prev, curr in pairwise(matches):
-        between = text[prev.end() : curr.start()]
-        tail = between.lstrip()
-        ended_inside_quote = (
-            prev.group(0)[-2:-1] in ".!?" and bool(tail) and tail[0].isupper()
-        )
-        if any(sep in between for sep in ".!?;") or ended_inside_quote:
-            groups.append([])
-        groups[-1].append(curr.group(1) or curr.group(2))
-    return groups
+def _extract_quotes_strict(text: str) -> list[str]:
+    quotes = [_match_text(match) for match in _QUOTED.finditer(text)]
+    remainder = _QUOTED.sub("", text)
+    if any(ch in _STRICT_QUOTE_CHARS for ch in remainder):
+        raise PerceptionError("explain: Gemini produced unmatched or malformed quotation marks")
+    return quotes
 
 
 def _normalize_text(text: str) -> str:
-    cleaned = text.replace("’", "'").replace("‘", "'").replace("“", '"').replace("”", '"')
+    cleaned = unicodedata.normalize("NFC", text)
+    cleaned = cleaned.replace("’", "'").replace("‘", "'").replace("“", '"').replace("”", '"')
     return _NON_WORD.sub(" ", cleaned.casefold()).strip()
 
 
@@ -477,6 +526,8 @@ def _haystacks(submitted: list[Observation], source: list[Observation]) -> list[
     for group in (submitted, source):
         by_stream: dict[tuple[str, str], list[Observation]] = {}
         for obs in group:
+            if obs.kind not in _VERBATIM_KINDS:
+                continue
             norm = _normalize_text(obs.text)
             if norm:
                 texts.append(f" {norm} ")
@@ -502,9 +553,11 @@ def _haystacks(submitted: list[Observation], source: list[Observation]) -> list[
 
 
 def _quote_grounded(quote: str, haystacks: list[str]) -> bool:
+    if not haystacks:
+        return False
     segments = [seg for part in _ELLIPSIS.split(quote) if (seg := _normalize_text(part))]
     if not segments:
-        return True
+        return False
     for haystack in haystacks:
         pos = 0
         for segment in segments:
@@ -521,7 +574,7 @@ def _quote_grounded(quote: str, haystacks: list[str]) -> bool:
 def _validate_quotations(
     statement: str, submitted: list[Observation], source: list[Observation]
 ) -> None:
-    quotes = _extract_quotes(statement)
+    quotes = _extract_quotes_strict(statement)
     if not quotes:
         return
     haystacks = _haystacks(submitted, source)
@@ -537,11 +590,14 @@ def _validate_subtitle_answer(
     comparisons: list[_SubtitleComparison],
     pairs_by_id: dict[str, _SubtitlePair],
 ) -> None:
-    validated_pair_haystacks: list[list[str]] = []
+    seen_pair_ids: set[str] = set()
     for comp in comparisons:
         pair = pairs_by_id.get(comp.pair_id)
         if pair is None:
             raise PerceptionError(f"explain: Gemini cited unknown subtitle pair: {comp.pair_id!r}")
+        if comp.pair_id in seen_pair_ids:
+            raise PerceptionError(f"explain: Gemini repeated subtitle pair: {comp.pair_id!r}")
+        seen_pair_ids.add(comp.pair_id)
         speech_haystacks = _haystacks(list(pair.speech), [])
         subtitle_haystacks = _haystacks(list(pair.subtitle), [])
         speech_norm = _normalize_text(comp.speech_quote)
@@ -562,24 +618,13 @@ def _validate_subtitle_answer(
                 raise PerceptionError(
                     f"explain: Gemini claimed a mismatch for identical speech and subtitle in {comp.pair_id}"
                 )
-        validated_pair_haystacks.append(speech_haystacks + subtitle_haystacks)
 
-    clause_groups = _quotes_by_clause(explanation)
-    if not clause_groups:
-        return
-    if not validated_pair_haystacks:
+    quotes = _extract_quotes_strict(explanation)
+    if quotes:
         raise PerceptionError(
-            f"explain: Gemini quoted text not present in relevant observations: {clause_groups[0][0]!r}"
+            "explain: Gemini must place verbatim speech and subtitle quotes in comparisons, "
+            f"not explanation: {quotes[0]!r}"
         )
-    for clause_quotes in clause_groups:
-        if not any(
-            all(_quote_grounded(quote, haystacks) for quote in clause_quotes)
-            for haystacks in validated_pair_haystacks
-        ):
-            raise PerceptionError(
-                "explain: Gemini quoted text not grounded within a single validated subtitle pair: "
-                f"{clause_quotes!r}"
-            )
 
 
 def _format_subtitle_statement(
