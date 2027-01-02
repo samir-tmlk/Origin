@@ -13,7 +13,17 @@ from typing import Literal
 from google.genai import types
 from pydantic import BaseModel, ConfigDict
 
-from origin.contracts import EditKind, EditOperation, Evidence, Finding, Interval, Observation, Status, Tier
+from origin.contracts import (
+    EPSILON,
+    EditKind,
+    EditOperation,
+    Evidence,
+    Finding,
+    Interval,
+    Observation,
+    Status,
+    Tier,
+)
 
 from ._gemini import REASONING_MODEL, GeminiRole, PerceptionError, enum_schema, object_schema
 from ._perceiver import SAMPLING_SECONDS
@@ -29,6 +39,7 @@ _CEILING = {
 
 _AUDIO_KINDS = frozenset({"speech", "sound"})
 _SUBTITLE_COMPARE_KINDS = frozenset({"speech", "subtitle"})
+_CONTINUOUS_KINDS = frozenset({"speech", "subtitle"})
 _VISUAL_KINDS = frozenset({"scene", "on_screen_text", "subtitle", "entity", "event"})
 
 _QUOTED = re.compile(
@@ -116,9 +127,24 @@ def _overlaps(a: Interval, b: Interval, margin: float = 0.0) -> bool:
 
 
 def _filter_source(source: list[Observation], source_id: str | None) -> list[Observation]:
-    if source_id and any(o.asset_or_source_id == source_id for o in source):
+    if source_id is not None:
         return [o for o in source if o.asset_or_source_id == source_id]
     return list(source)
+
+
+def _paired_speech_and_subtitles(observations: list[Observation]) -> list[Observation]:
+    """Keep only speech and subtitle observations that temporally overlap in the same video."""
+    speech = [o for o in observations if o.kind == "speech"]
+    subtitles = [o for o in observations if o.kind == "subtitle"]
+    paired: set[int] = set()
+    for sp in speech:
+        for sb in subtitles:
+            if sp.asset_or_source_id == sb.asset_or_source_id and _overlaps(
+                sp.interval, sb.interval, margin=SAMPLING_SECONDS
+            ):
+                paired.add(id(sp))
+                paired.add(id(sb))
+    return [o for o in observations if id(o) in paired]
 
 
 def _matching(
@@ -147,17 +173,17 @@ def _select_relevant_observations(
         use_src = edit.reference is not None or edit.query is None
         rel_sub = _matching(submitted, edit.query, kinds=_SUBTITLE_COMPARE_KINDS) if use_sub else []
         rel_src = _matching(scoped_source, edit.reference, kinds=_SUBTITLE_COMPARE_KINDS) if use_src else []
-        speech = [o for o in rel_sub + rel_src if o.kind == "speech"]
-        subtitles = [o for o in rel_sub + rel_src if o.kind == "subtitle"]
-        if edit.query is None and edit.reference is None:
-            sufficient = any(
-                _overlaps(sp.interval, sb.interval, margin=SAMPLING_SECONDS)
-                for sp in speech
-                for sb in subtitles
-            )
+        paired_sub = _paired_speech_and_subtitles(rel_sub)
+        paired_src = _paired_speech_and_subtitles(rel_src)
+        if edit.query is not None:
+            sufficient = bool(paired_sub)
+        elif edit.reference is not None:
+            sufficient = bool(paired_src)
         else:
-            sufficient = bool(speech) and bool(subtitles)
-        return rel_sub, rel_src, sufficient
+            sufficient = bool(paired_sub or paired_src)
+        if sufficient:
+            return paired_sub, paired_src, True
+        return rel_sub, rel_src, False
 
     use_sub_direct = edit.query is not None or edit.reference is None
     use_src_direct = edit.reference is not None or edit.query is None
@@ -201,18 +227,39 @@ def _normalize_text(text: str) -> str:
     return _NON_WORD.sub(" ", cleaned.casefold()).strip()
 
 
+def _append_run(texts: list[str], run: list[Observation]) -> None:
+    if len(run) > 1:
+        joined = _normalize_text(" ".join(o.text for o in run))
+        if joined:
+            texts.append(f" {joined} ")
+
+
 def _haystacks(submitted: list[Observation], source: list[Observation]) -> list[str]:
     texts: list[str] = []
     for group in (submitted, source):
-        ordered = sorted(group, key=lambda o: (o.interval.start, o.interval.end))
-        for obs in ordered:
+        by_stream: dict[tuple[str, str], list[Observation]] = {}
+        for obs in group:
             norm = _normalize_text(obs.text)
             if norm:
                 texts.append(f" {norm} ")
-        if len(ordered) > 1:
-            joined = _normalize_text(" ".join(o.text for o in ordered))
-            if joined:
-                texts.append(f" {joined} ")
+            if obs.kind in _CONTINUOUS_KINDS:
+                by_stream.setdefault((obs.asset_or_source_id, obs.kind), []).append(obs)
+        for stream in by_stream.values():
+            ordered = sorted(stream, key=lambda o: (o.interval.start, o.interval.end))
+            run: list[Observation] = []
+            for obs in ordered:
+                if run:
+                    gap = obs.interval.start - run[-1].interval.end
+                    contiguous = (
+                        -EPSILON <= gap <= SAMPLING_SECONDS
+                        and obs.interval.end > run[-1].interval.end
+                    )
+                    if not contiguous:
+                        _append_run(texts, run)
+                        run = [obs]
+                        continue
+                run.append(obs)
+            _append_run(texts, run)
     return texts
 
 
