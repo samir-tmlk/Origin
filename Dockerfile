@@ -6,6 +6,7 @@ COPY web/package.json web/package-lock.json ./
 RUN npm ci
 COPY web/ ./
 COPY deploy/next.config.mjs ./
+COPY deploy/layout.tsx ./app/
 # The previews in public/ belong to the recorded example, which this page never shows.
 RUN rm -f public/*.mp4 && npm run build
 # The Gemini API terms and the brief require both statements on the page that visitors get.

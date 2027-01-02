@@ -31,8 +31,8 @@ The live app must stay up until **January 16** ([rules](../docs/hackathon.md)).
    ```
 
    The first run downloads about 260 MB of corpus videos, which Wikimedia may slow down to half an hour. Model names
-   come from the environment, `.env` or `.env.example`. The image build stops if the page does not state the 18+ notice
-   and what is searched.
+   come from the environment, `.env` or `.env.example`. The 18+ notice and what is searched are stated by `deploy/layout.tsx`,
+   which replaces `web/app/layout.tsx` in the image. The image build stops if the built page lacks either.
 6. **Check the address it prints**, in a private window:
    - The page shows the 18+ notice and what is searched, and no "Fixture data" banner.
    - The corpus list says the index is ready. Until then, investigations wait. How long this takes was not measured.

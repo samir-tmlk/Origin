@@ -171,6 +171,17 @@ def test_the_image_gets_what_the_dockerfile_copies():
     assert names and all((ROOT / name).exists() for name in names)
 
 
+def test_the_image_replaces_the_page_layout_with_one_that_states_the_notices():
+    """Checks the source only. The image build checks the page that comes out."""
+    dockerfile = (ROOT / "Dockerfile").read_text()
+    replaced = dockerfile.index("COPY deploy/layout.tsx ./app/\n")
+    assert dockerfile.index("COPY web/ ./\n") < replaced < dockerfile.index("npm run build")
+    assert (ROOT / "web" / "app" / "layout.tsx").is_file()
+    layout = (ROOT / "deploy" / "layout.tsx").read_text()
+    shown = " ".join(re.sub(r"<[^>]*>", "", layout[layout.index("<aside") :]).split())
+    assert "18+" in shown and "openly licensed videos, not the whole Internet" in shown
+
+
 def test_exactly_the_demos_videos_are_collected(videos, tmp_path, monkeypatch):
     data, target = tmp_path / "data", tmp_path / "target"
     (data / "corpus").mkdir(parents=True)
