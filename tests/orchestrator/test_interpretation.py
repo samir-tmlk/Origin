@@ -252,13 +252,15 @@ def joined(path, first, second, out):
     return out
 
 
-def test_without_a_key_it_only_measures(sources, tmp_path, gemini, monkeypatch):
+@pytest.mark.parametrize("unset", ["GEMINI_API_KEY", "ORIGIN_MODEL_PERCEPTION", "ORIGIN_MODEL_REASONING"])
+def test_unless_gemini_is_configured_it_only_measures(sources, tmp_path, gemini, monkeypatch, unset):
     """As a benchmark run must, so that it neither depends on a model quota nor spends it."""
-    monkeypatch.setenv("GEMINI_API_KEY", " ")
+    monkeypatch.setenv(unset, " ")
     report = decompile(joined(sources["one"], (1, 4), (7, 10), tmp_path / "query.mp4"), sources)
     assert not gemini
     assert report.investigation.state == "complete" and not report.findings
-    assert any("removed passage" in note and "was not interpreted" in note for note in report.unresolved)
+    (note,) = [note for note in report.unresolved if "removed passage" in note]
+    assert "was not interpreted" in note and f"({unset} is not set)" in note
 
 
 def test_roles_are_given_together(sources):
@@ -267,12 +269,15 @@ def test_roles_are_given_together(sources):
 
 
 def test_a_failing_model_leaves_the_measured_report(sources, tmp_path, gemini, monkeypatch):
-    monkeypatch.delenv("ORIGIN_MODEL_PERCEPTION")
+    def unavailable(**_):
+        raise ConnectionError("synthetic outage")
+
+    monkeypatch.setattr(genai.Client().models, "generate_content", unavailable)
     query = joined(sources["one"], (1, 4), (7, 10), tmp_path / "query.mp4")
     report = decompile(query, sources)
     assert report.investigation.state == "partial" and not report.findings
     assert [e.kind for e in report.timeline.edits] == [EditKind.REMOVED]
-    assert "was not interpreted" in report.unresolved[0] and "ORIGIN_MODEL_PERCEPTION" in report.unresolved[0]
+    assert "was not interpreted" in report.unresolved[0] and "synthetic outage" in report.unresolved[0]
     through_ledger(report)
 
 

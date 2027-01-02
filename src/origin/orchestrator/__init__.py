@@ -42,6 +42,7 @@ from .interpret import Interpretation, Roles, interpret, not_interpreted
 from .sound import Reach, Spectrum, reach
 
 SAME_PICTURE_BITS = 48  # of 256; frame hashes this close show the same picture, unrelated ones differ in about 128
+GEMINI_SETTINGS = ("GEMINI_API_KEY", "ORIGIN_MODEL_PERCEPTION", "ORIGIN_MODEL_REASONING")
 
 _media: ports.Media = Media()
 _printer: ports.Fingerprinter = Fingerprinter()
@@ -446,9 +447,14 @@ def _search(
     return indexed, matched, catalog, matches, evidence
 
 
+def _unset() -> list[str]:
+    """Settings that Gemini needs and does not have. Lacking one is not a failure: no model is asked."""
+    return [name for name in GEMINI_SETTINGS if not os.environ.get(name, "").strip()]
+
+
 def _gemini_roles() -> Roles | None:
-    """Gemini in every model role, or None without GEMINI_API_KEY."""
-    if not os.environ.get("GEMINI_API_KEY", "").strip():
+    """Gemini in every model role, or None unless all its settings are there."""
+    if _unset():
         return None
     # Imported here because measuring must work without the Gemini SDK.
     from origin.perception import GeminiInterpreter, GeminiPerceiver, GeminiSkeptic
@@ -475,7 +481,8 @@ def _interpreted(
     roles: Roles | None,
 ) -> Interpretation:
     if roles is None:
-        return not_interpreted(timeline, "no model was asked (GEMINI_API_KEY is not set)")
+        unset = ", ".join(f"{name} is not set" for name in _unset())
+        return not_interpreted(timeline, f"no model was asked ({unset})")
 
     def passage(source_id: str, wanted: Interval, folder: Path) -> tuple[MediaAsset, Interval]:
         source = indexed[source_id]
@@ -502,8 +509,9 @@ def decompile(
     """Search only the supplied files, then have models interpret the edits that were measured.
 
     Invalid media aborts the investigation. The models are the ones passed in, or else Gemini if
-    GEMINI_API_KEY is set; leave it unset to only measure, as a benchmark should. Without models, or when
-    one fails, the measured report is returned and says what was not interpreted.
+    GEMINI_API_KEY and both model names are set; leave the key unset to only measure, as a benchmark should.
+    Without models, or when one fails, the measured report is returned and says what was not interpreted.
+    Only a failure makes it partial.
     """
     roles = _roles(perceiver=perceiver, interpreter=interpreter, skeptic=skeptic)
     started = datetime.now(UTC)

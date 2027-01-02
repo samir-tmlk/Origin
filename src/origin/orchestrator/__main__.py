@@ -1,4 +1,4 @@
-"""Print a JSON report for a montage and the local corpus, interpreted by Gemini if GEMINI_API_KEY is set."""
+"""Print a JSON report for a montage and the local corpus, interpreted by Gemini if it is configured."""
 
 import argparse
 import os
