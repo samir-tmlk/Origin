@@ -28,7 +28,9 @@ VIDEO_SUFFIXES = {
 
 def local_sources(folder: Path) -> dict[str, Path]:
     """Use corpus file stems as source IDs, as in the corpus downloader."""
-    if not folder.exists():
+    # A missing optional corpus is empty. A broken link to a configured corpus
+    # must surface the filesystem error instead of reporting a successful search.
+    if not folder.exists() and not folder.is_symlink():
         return {}
     sources = {}
     for path in sorted(folder.iterdir()):

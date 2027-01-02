@@ -28,6 +28,16 @@ def test_missing_corpus_target_is_reported(tmp_path):
         local_sources(tmp_path)
 
 
+def test_cli_rejects_broken_corpus_link(tmp_path, monkeypatch, capsys):
+    (tmp_path / "corpus").symlink_to(tmp_path / "missing", target_is_directory=True)
+    monkeypatch.setenv("ORIGIN_DATA_DIR", str(tmp_path))
+    monkeypatch.setattr(sys, "argv", ["origin.orchestrator", "decompile", "query.mp4"])
+    assert main() == 1
+    captured = capsys.readouterr()
+    assert not captured.out
+    assert str(tmp_path / "corpus") in captured.err
+
+
 def test_cli_reports_component_timeout(monkeypatch, tmp_path, capsys):
     def timeout(montage, sources):
         raise subprocess.TimeoutExpired("ffmpeg", 60)
