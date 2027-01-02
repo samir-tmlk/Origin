@@ -1,0 +1,164 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<meta name="apple-mobile-web-app-capable" content="yes">
+<meta name="apple-mobile-web-app-title" content="Origin build">
+<title>Origin build</title>
+<style>
+:root{--fg:#1f2328;--mut:#656d76;--line:#d0d7de;--card:#f6f8fa;--bg:#fff;--ok:#1a7f37;--run:#0969da;--warn:#9a6700;--bad:#cf222e}
+@media (prefers-color-scheme:dark){:root{--fg:#e6edf3;--mut:#8b949e;--line:#30363d;--card:#161b22;--bg:#0d1117;--ok:#3fb950;--run:#58a6ff;--warn:#d29922;--bad:#f85149}}
+*{box-sizing:border-box}
+body{margin:0;font:14px/1.45 -apple-system,system-ui,sans-serif;color:var(--fg);background:var(--bg)}
+main{max-width:940px;margin:0 auto;padding:16px}
+h1{font-size:20px;margin:0}
+h2{font-size:13px;color:var(--mut);margin:22px 0 8px;font-weight:600}
+header{display:flex;justify-content:space-between;align-items:center;gap:10px;flex-wrap:wrap}
+.pill{border:1.5px solid currentColor;border-radius:99px;padding:3px 12px;font-weight:600;font-size:13px}
+.banner{margin-top:12px;border:1px solid var(--warn);border-radius:10px;padding:10px 12px;color:var(--warn)}
+.stats{display:grid;grid-template-columns:repeat(auto-fit,minmax(150px,1fr));gap:8px;margin-top:14px}
+.stat,.task{border:1px solid var(--line);background:var(--card);border-radius:10px;padding:10px 12px}
+.stat b{display:block;font-size:22px}
+.stat span,.sub{color:var(--mut);font-size:12px}
+.bar{display:flex;gap:3px;margin-top:12px}
+.bar i{flex:1;height:10px;border-radius:3px;background:var(--line)}
+.bar i.merged{background:var(--ok)}.bar i.working{background:var(--run)}.bar i.parked{background:var(--bad)}
+.grid{display:grid;grid-template-columns:repeat(auto-fill,minmax(210px,1fr));gap:8px}
+.task{border-left:4px solid var(--line)}
+.task.merged{border-left-color:var(--ok)}.task.working{border-left-color:var(--run)}
+.task.paused{border-left-color:var(--warn)}.task.parked{border-left-color:var(--bad)}
+.task b{display:block}
+.state{font-size:12px;font-weight:600;color:var(--mut)}
+.merged .state{color:var(--ok)}.working .state{color:var(--run)}.paused .state{color:var(--warn)}.parked .state{color:var(--bad)}
+.working .state::before{content:"● ";animation:blink 1.4s infinite}
+@keyframes blink{50%{opacity:.25}}
+@media (prefers-reduced-motion:reduce){.working .state::before{animation:none}}
+ul{list-style:none;margin:0;padding:0}
+li{display:flex;gap:10px;padding:6px 0;border-bottom:1px solid var(--line)}
+li time{color:var(--mut);font-variant-numeric:tabular-nums;white-space:nowrap}
+footer{margin:18px 0;color:var(--mut);font-size:12px}
+</style>
+</head>
+<body>
+<main>
+<header><h1>Origin build</h1><span class="pill" id="pill">Loading…</span></header>
+<div id="banner"></div>
+<div class="stats" id="stats"></div>
+<div class="bar" id="bar" role="img"></div>
+<div id="stages"></div>
+<div id="scores"></div>
+<h2>Latest activity</h2>
+<ul id="events"></ul>
+<footer id="foot"></footer>
+</main>
+<script>
+const REPO = "samir-tmlk/Origin";
+const DEADLINE = new Date("2027-01-11T07:59:00Z"), GATE = new Date("2027-01-04T22:59:00Z");
+const STAGES = [["Core", ["T01","T02","T03","T04"]], ["First working decompile", ["T05"]],
+  ["Product", ["T06","T07","T14","T08","T09","T10"]], ["Ship", ["T11","T13","T12"]],
+  ["Social context & deceptive cuts", ["T15","T16","T17"]]];
+const NAMES = {opus:"Opus", sonnet:"Sonnet", neon:"Neon", astra:"Astra"};
+const DOING = {test_writer:"is writing tests", builder_core:"is building", builder_small:"is building",
+  builder_gemini:"is building", reviewer:"is reviewing", second_reviewer:"is reviewing", arbiter:"is settling a dispute",
+  architect:"is changing a contract", improver:"is improving the score", retro:"is noting lessons"};
+const $ = id => document.getElementById(id);
+const el = (tag, text, cls) => { const e = document.createElement(tag); if (text != null) e.textContent = text;
+  if (cls) e.className = cls; return e; };
+const who = m => NAMES[m] || m;
+
+function look(task, data) {
+  if (task.phase === "merged") return ["merged", "Done"];
+  if (task.phase === "parked") return ["parked", "Stuck, needs you"];
+  if (task.phase === "pending") return ["waiting", "Waiting"];
+  if (!data.running) return ["paused", "Paused"];
+  return ["working", task.role ? `${who(task.model)} ${DOING[task.role] || "is working"}` : "Working"];
+}
+
+function sentence(e) {
+  const t = e.task === "-" ? "Build" : e.task, m = who(e.model);
+  return ({
+    call: `${t}: ${m} ${DOING[e.role] || "started"}`,
+    review_rejected: `${t}: review found ${e.count} problem${e.count === 1 ? "" : "s"}, back to the builder`,
+    checks_failed: `${t}: checks failed, back to the builder`,
+    tests_rejected: `${t}: tests rejected, rewriting`,
+    merged: `${t}: done and merged`,
+    escalate: `${t}: moved to a stronger model`,
+    limited: `${t}: ${m} hit its usage limit`,
+    waiting_for_quota: `${t}: waiting for a usage limit to reset`,
+    needs_human: `${t}: needs you`,
+    out_of_lane: `${t}: change outside its area, reverted`,
+    merge_rejected: `${t}: failed after merging, back to the builder`,
+    idle: "Nothing left that can run"
+  })[e.event] || `${t}: ${e.event.replaceAll("_", " ")}`;
+}
+
+const left = d => { const h = Math.floor((d - Date.now()) / 36e5);
+  return h < 0 ? "passed" : h < 48 ? `${h} h` : `${Math.floor(h / 24)} d ${h % 24} h`; };
+
+function draw(data) {
+  const age = Math.round((Date.now() - new Date(data.updated)) / 60000);
+  const stale = !window.SNAPSHOT && age > 12;
+  const [label, color] = stale ? ["No signal", "--warn"] : data.running ? ["Running", "--ok"] : ["Stopped", "--warn"];
+  $("pill").textContent = label; $("pill").style.color = `var(${color})`;
+
+  const banner = $("banner"); banner.replaceChildren();
+  if (stale) banner.append(el("div", `Nothing received for ${age} minutes. Check that the Mac is awake, online and plugged in.`, "banner"));
+  if (data.needs_you.length) banner.append(el("div", `Needs you: ${data.needs_you.join(", ")}. Details are in ops/run/INBOX.md on the Mac.`, "banner"));
+
+  const done = data.tasks.filter(t => t.phase === "merged").length;
+  const gate = data.tasks.find(t => t.id === "T05")?.phase === "merged";
+  $("stats").replaceChildren(...[
+    [`${done} / ${data.tasks.length}`, "tasks done"],
+    [left(DEADLINE), "until the submission deadline"],
+    [gate ? "Passed" : left(GATE), gate ? "first working decompile" : "to reach the first decompile (T05)"]
+  ].map(([big, small]) => { const s = el("div", null, "stat"); s.append(el("b", big), el("span", small)); return s; }));
+
+  $("bar").replaceChildren(...data.tasks.map(t => el("i", null, look(t, data)[0])));
+  $("bar").setAttribute("aria-label", `${done} of ${data.tasks.length} tasks done`);
+
+  $("stages").replaceChildren(...STAGES.flatMap(([title, ids]) => {
+    const grid = el("div", null, "grid");
+    for (const id of ids) {
+      const t = data.tasks.find(x => x.id === id); if (!t) continue;
+      const [cls, text] = look(t, data), card = el("div", null, `task ${cls}`);
+      const missing = t.needs.filter(n => data.tasks.find(x => x.id === n)?.phase !== "merged");
+      card.append(el("b", `${id} · ${t.name}`), el("span", text, "state"));
+      if (cls === "waiting" && missing.length) card.append(el("div", `after ${missing.join(", ")}`, "sub"));
+      if (t.rejected && cls !== "merged") card.append(el("div", `sent back ${t.rejected}×`, "sub"));
+      grid.append(card);
+    }
+    return [el("h2", title), grid];
+  }));
+
+  const tries = data.experiments || [];
+  $("scores").replaceChildren(el("h2", "Measured accuracy"), el("div", tries.length
+    ? `${tries.filter(x => x.kept).length} of ${tries.length} improvements kept. Latest segment F1: ${tries.at(-1).segment_f1 ?? "n/a"}`
+    : "Nothing measured yet. Scores appear once the first decompile works.", "sub"));
+
+  $("events").replaceChildren(...data.events.slice(-12).reverse().map(e => {
+    const li = el("li"), at = new Date(e.at);
+    li.append(el("time", at.toLocaleString([], {weekday:"short", hour:"2-digit", minute:"2-digit"})), el("span", sentence(e)));
+    return li;
+  }));
+  $("foot").textContent = `Last update ${new Date(data.updated).toLocaleTimeString([], {hour:"2-digit", minute:"2-digit"})}. Refreshes by itself.`;
+}
+
+async function refresh() {
+  if (window.SNAPSHOT) return draw(window.SNAPSHOT);
+  const sources = [
+    [`https://api.github.com/repos/${REPO}/contents/status.json?ref=status`, {headers: {Accept: "application/vnd.github.raw+json"}}],
+    [`https://raw.githubusercontent.com/${REPO}/status/status.json?t=${Date.now()}`, {}]
+  ];
+  for (const [url, options] of sources) {
+    try { const r = await fetch(url, {cache: "no-store", ...options}); if (r.ok) return draw(await r.json()); }
+    catch {}
+  }
+  $("pill").textContent = "Cannot reach GitHub";
+}
+refresh();
+setInterval(refresh, 90000);
+document.addEventListener("visibilitychange", () => document.hidden || refresh());
+</script>
+</body>
+</html>
