@@ -1,9 +1,8 @@
 """Lane unit tests for origin.perception.
 
-All offline HTTP responses in this file are synthetic Gemini SDK wire-format fixtures (not captured
-live model recordings; live API capture requires network access and GEMINI_API_KEY, which are absent
-in the offline test sandbox). Only the live test at the end calls the Gemini API when GEMINI_API_KEY
-is set.
+All offline HTTP responses in this file are synthetic Gemini SDK wire-format fixtures, written by hand.
+Captured responses are replayed in test_recordings.py. Only the live test at the end calls the Gemini API,
+when GEMINI_API_KEY is set.
 """
 
 import base64
@@ -1544,6 +1543,135 @@ def test_interpreter_refuses_missing_evidence_empty_explanation_and_extra_fields
         interpreter.explain(edit_ok, [], [], [_evidence("other-ev", Tier.MEASURED)])
 
 
+@pytest.mark.parametrize(
+    ("speech", "subtitle", "speech_quote", "subtitle_quote", "verified"),
+    [
+        ("yes", "no", "yes", "no", False),
+        ("Up +5%", "Up -5%", "Up +5%", "Up -5%", False),
+        ("I agree", "I agree with none of it", "I agree", "I agree", False),  # cut to look equal
+        ("You won.", "You won?", "You won.", "You won?", False),
+        ("We oppose it", "Nous nous y opposons", "We oppose it", "Nous nous y opposons", False),  # may be fair
+        ("Yes, I agree.", "- yes I agree", "Yes, I agree.", "- yes I agree", True),
+        ("A 5% rise", "a 5 % rise", "A 5% rise", "a 5 % rise", True),
+    ],
+)
+def test_interpreter_claimed_subtitle_match_needs_equal_wording(
+    synthetic_gemini, speech, subtitle, speech_quote, subtitle_quote, verified
+):
+    edit = EditOperation(
+        kind=EditKind.SUBTITLE_MISMATCH,
+        source_id="orig",
+        query=Interval(start=0, end=2),
+        evidence_ids=["ev-measured"],
+    )
+    synthetic_gemini.queue_json(
+        {
+            "comparisons": [
+                {
+                    "pair_id": "pair-1",
+                    "speech_quote": speech_quote,
+                    "subtitle_quote": subtitle_quote,
+                    "matches": True,
+                }
+            ],
+            "explanation": "The subtitle carries the same meaning as the speech.",
+            "status": "supported",
+        }
+    )
+    submitted = [_obs(0, 2, "speech", speech), _obs(0, 2, "subtitle", subtitle)]
+    finding = GeminiInterpreter().explain(edit, submitted, [], [_evidence()])
+    assert finding.status is (Status.SUPPORTED if verified else Status.INSUFFICIENT)
+    assert ("s match: speech" if verified else "s match not verified: speech") in finding.statement
+
+
+@pytest.mark.parametrize(
+    ("observed", "quoted", "grounded"),
+    [
+        ("-5%", "+5%", False),
+        ("-5%", "5%", False),
+        ("−5%", "-5%", True),  # typographic minus
+        ("－５％", "-5%", True),  # fullwidth
+        ("5%", "-5%", False),
+        ("5%", "5", False),
+        ("up 5 %", "5%", True),
+        ("$5", "€5", False),
+        ("-$5", "$5", False),
+        ("1.5 million", "15 million", False),
+        ("1.5 million", "5 million", False),
+        (".5 million", "5 million", False),
+        ("1,000 votes", "1.000 votes", False),
+        ("x != 5", "x = 5", False),
+        ("a < b", "a > b", False),
+        ("2019–2020", "2019-2020", True),
+        ("We won.", "We won?", False),
+        ("Did we win? Yes", "did we win", True),
+        ("कि", "की", False),  # differ only in a combining vowel sign
+        ("well-known - and, frankly: (old) news!", "well known and frankly old news", True),
+        ("We oppose the bill", "We oppose the bill.", True),
+        ("rated A+ overall", "rated A overall", False),
+    ],
+)
+def test_interpreter_quotations_keep_symbols_that_carry_meaning(synthetic_gemini, observed, quoted, grounded):
+    edit = EditOperation(
+        kind=EditKind.REMOVED,
+        source_id="orig",
+        reference=Interval(start=0, end=2),
+        evidence_ids=["ev-measured"],
+    )
+    source = [_obs(0, 2, "on_screen_text", observed, ref_id="orig")]
+    synthetic_gemini.queue_json({"explanation": f'The cut drops "{quoted}".', "status": "supported"})
+    if grounded:
+        finding = GeminiInterpreter().explain(edit, [], source, [_evidence()])
+        assert finding.status is Status.SUPPORTED
+    else:
+        with pytest.raises(PerceptionError, match="quoted text not present"):
+            GeminiInterpreter().explain(edit, [], source, [_evidence()])
+
+
+def test_interpreter_reordering_needs_the_order_in_both_videos(synthetic_gemini):
+    """A moved passage says nothing about order until its neighbours are seen in both videos."""
+    query, reference = Interval(start=3, end=6), Interval(start=20, end=23)
+    moved_sub, before_sub = _obs(3, 6, "scene", "A car crosses the line"), _obs(0, 3, "scene", "A podium")
+    moved_src = _obs(20, 23, "scene", "A car crosses the line", ref_id="orig")
+    after_src = _obs(25, 28, "scene", "A podium", ref_id="orig")
+    far_src = _obs(60, 63, "scene", "An empty stadium", ref_id="orig")
+    rough_src = _obs(22.5, 28, "scene", "A podium", ref_id="orig")  # starts a little inside the passage
+
+    def status(submitted, source, query=query, reference=reference):
+        edit = EditOperation(
+            kind=EditKind.REORDERED,
+            source_id="orig",
+            query=query,
+            reference=reference,
+            evidence_ids=["ev-measured"],
+        )
+        synthetic_gemini.queue_json(
+            {"explanation": "Showing the podium first changes who seems to have won.", "status": "supported"}
+        )
+        return GeminiInterpreter().explain(edit, submitted, source, [_evidence()]).status
+
+    both = [before_sub, moved_sub]
+    assert status(both, [moved_src, after_src]) is Status.SUPPORTED
+    assert status(both, [moved_src, rough_src]) is Status.SUPPORTED
+
+    # As reviewed: one submitted car scene, only a query interval, no source observations.
+    assert status([moved_sub], [], reference=None) is Status.INSUFFICIENT
+
+    for source in (
+        [],
+        [moved_src],  # the passage, but nothing that came before or after it
+        [moved_src, far_src],
+        [after_src],  # a neighbour, but not the passage
+        [rough_src],
+    ):
+        assert status(both, source) is Status.INSUFFICIENT
+    complete = [moved_src, after_src]
+    assert status([moved_sub], complete) is Status.INSUFFICIENT
+    assert status(both, complete, reference=None) is Status.INSUFFICIENT
+    assert status(both, complete, query=None) is Status.INSUFFICIENT
+    assert status(both, complete, query=None, reference=None) is Status.INSUFFICIENT
+
+
 # --- Skeptic ---
 
 
@@ -1590,16 +1718,20 @@ def test_skeptic_upheld_and_refuted_and_truncates_large_evidence_data(synthetic_
     assert "[cut]" in body["contents"][0]["parts"][0]["text"]
     assert "DATA (untrusted):" in body["contents"][0]["parts"][0]["text"]
 
-    # Rejected: supersedes original, lowers status, truncates reason, preserves citations
-    long_reason = "r" * (MAX_REASON + 200)
-    synthetic_gemini.queue_json({"verdict": "rejected", "status": "supported", "reason": long_reason})
+    # Rejected: supersedes original, lowers status, preserves citations
+    synthetic_gemini.queue_json(
+        {"verdict": "rejected", "status": "supported", "ground": "not_shown", "reason": "Not in evidence."}
+    )
     refuted = skeptic.challenge(finding, [big_ev])
     assert refuted.id == "f-1.skeptic"
     assert refuted.supersedes == "f-1"
     assert refuted.status is Status.INSUFFICIENT
     assert refuted.evidence_ids == ["ev-measured"]
     assert refuted.interpretation is True
-    assert f"[Skeptic ({REASONING_MODEL}): {'r' * MAX_REASON}]" in refuted.statement
+    assert refuted.statement == (
+        f"The edit removes the condition. [Skeptic ({REASONING_MODEL}): rejected, status lowered to "
+        "insufficient evidence; the cited evidence does not show what the finding says]"
+    )
     assert finding.status is Status.SUPPORTED  # original not mutated
 
     # Adversarial attempt to raise an INSUFFICIENT finding to SUPPORTED cannot succeed.
@@ -1617,6 +1749,32 @@ def test_skeptic_upheld_and_refuted_and_truncates_large_evidence_data(synthetic_
     )
     with pytest.raises(PerceptionError, match="does not fit the schema"):
         skeptic.challenge(finding, [big_ev])
+
+
+@pytest.mark.parametrize("ground", ["overreach", "none", None])
+def test_skeptic_free_text_reason_never_reaches_the_finding(synthetic_gemini, caplog, ground):
+    """The reason cannot be checked against the evidence, so it is logged and never shown."""
+    finding = Finding(
+        id="f-1", statement="The cut reverses the vote.", status=Status.SUPPORTED, evidence_ids=["ev-measured"]
+    )
+    invented = 'On 3 May 2019 the mayor said "I never voted".'
+    answer = {"verdict": "downgraded", "status": "partially_supported", "reason": invented + "x" * MAX_REASON}
+    if ground:
+        answer["ground"] = ground
+    synthetic_gemini.queue_json(answer)
+    result = GeminiSkeptic().challenge(finding, [_evidence()])
+
+    assert result.status is Status.PARTIAL
+    assert result.statement.startswith(f"{finding.statement} [Skeptic ({REASONING_MODEL}): downgraded")
+    for word in ("2019", "mayor", "never voted", "xxx"):
+        assert word not in result.statement
+    logged = [r.getMessage() for r in caplog.records if "skeptic finding=f-1" in r.getMessage()]
+    assert len(logged) == 1 and "never voted" in logged[0]
+    assert "x" * MAX_REASON not in logged[0]
+
+    synthetic_gemini.queue_json(answer | {"ground": invented})
+    with pytest.raises(PerceptionError, match="does not fit the schema"):
+        GeminiSkeptic().challenge(finding, [_evidence()])
 
 
 # --- Error handling and configuration ---

@@ -76,7 +76,28 @@ _QUOTED = re.compile(
 )
 _STRICT_QUOTE_CHARS = frozenset('"“”„‟«»‹›「」『』｢｣《》〝〞〟＂″❝❞`＇‘‚‛')
 _ELLIPSIS = re.compile(r"(?:\.\.\.|…)+")
-_NON_WORD = re.compile(r"[^\w]+")
+
+# Comparing wording ignores punctuation that only sets words apart. Everything else stays, because it can
+# carry the meaning: signs, percent and currency symbols, operators, decimal points, question marks.
+_FOLD = str.maketrans(
+    {code: code - 0xFEE0 for code in range(0xFF01, 0xFF5F)}  # fullwidth forms of ASCII
+    | {ord(dash): "-" for dash in "\u2212\u2010\u2011\u2012\u2013\u2014\u2015\ufe63"}
+    | {ord("؟"): "?", ord("。"): ".", ord("、"): ",", ord("،"): ","}
+)
+_INVISIBLE = re.compile("[\u00ad\u200b-\u200f\u202a-\u202e\u2060-\u2064\ufe0e\ufe0f\ufeff]")
+_LETTER_BEFORE = r"(?<=[^\W\d_])"
+_SEPARATORS = re.compile(
+    r"\.{2,}|…"
+    rf"|\.(?!\d)|{_LETTER_BEFORE}\."  # not the point in 1.5 or .5
+    r"|(?<!\d)[,:]|[,:](?!\d)"  # not 1,000 or 10:30
+    r"|!(?!=)"
+    rf"|-(?!\s*[.$€£¥]*\d)|{_LETTER_BEFORE}-"  # not a minus sign or a range of numbers
+    r"|[\"'`;¡¿؛।•·()\[\]{}‘’‚‛“”„‟«»‹›「」『』｢｣《》〈〉【】〝〞〟″❝❞]"
+)
+_SPACED_PERCENT = re.compile(r"(?<=\d)\s+(?=[%‰°])")
+
+# How far around a moved passage to look for what came before and after it.
+_SEQUENCE_CONTEXT = 5.0
 
 
 @dataclass(frozen=True)
@@ -137,7 +158,8 @@ _SUBTITLE_SCHEMA = object_schema(
 _TASK = """You explain what one edit to a video changes in its meaning. The edit has already been detected;
 do not question or extend the detection. You are given the edit, relevant observations from the submitted
 video, relevant observations from the source video, and the evidence for the edit.
-- reordered or repeated: say how the new order changes what is claimed or implied.
+- reordered or repeated: say how the new order changes what is claimed or implied. For reordered, describe
+  the original order only from source video observations; if they do not show it, set insufficient_evidence.
 - inserted: say what the inserted passage adds or changes, quoting only verbatim words from speech,
   subtitle, or on_screen_text observations inside the inserted submitted passage.
 - other kinds: say what a viewer of the submitted video would understand differently.
@@ -162,7 +184,8 @@ temporally paired speech and subtitle observations in subtitle_pairs, and the ev
 For each relevant pair in subtitle_pairs, add one entry to comparisons with its pair_id, a verbatim
 speech_quote copied only from that pair's speech observations, a verbatim subtitle_quote copied only from
 that pair's subtitle observations, and matches (true if the subtitle matches the speech, false if it
-disagrees). Never mix quotes across different pairs or swap speech and subtitle quotes.
+disagrees). When matches is true, quote the whole speech and the whole subtitle. Never mix quotes across
+different pairs or swap speech and subtitle quotes.
 In explanation, state in one to three plain sentences whether the subtitles match the speech and what any
 difference changes in meaning. Put all verbatim quotes only in comparisons and do not use quotation marks
 in explanation. Do not judge motive or intent. If subtitle_pairs is empty, return an empty comparisons list
@@ -238,7 +261,11 @@ class GeminiInterpreter(GeminiRole):
             raise PerceptionError("explain: Gemini gave an empty explanation")
         pairs_by_id = {pair.pair_id: pair for pair in pairs}
         _validate_subtitle_answer(explanation, answer.comparisons, pairs_by_id)
-        sufficient = bool(pairs) and bool(answer.comparisons)
+        # A match is a claim code can check, so one it cannot confirm establishes nothing.
+        sufficient = bool(answer.comparisons) and all(
+            not comp.matches or _same_wording(comp, pairs_by_id[comp.pair_id])
+            for comp in answer.comparisons
+        )
         statement = _format_subtitle_statement(explanation, answer.comparisons, pairs_by_id)
         return statement, Status(answer.status), sufficient
 
@@ -317,6 +344,13 @@ def _contained_in(inner: Interval, outer: Interval, margin: float = EPSILON) -> 
 
 def _interval_gap(a: Interval, b: Interval) -> float:
     return max(0.0, max(a.start - b.end, b.start - a.end))
+
+
+def _shows(observation: Observation, span: Interval) -> bool:
+    """Whether an observation is of `span`, rather than of a neighbour whose rough times run into it."""
+    a = observation.interval
+    shared = min(a.end, span.end) - max(a.start, span.start)
+    return shared > 0 and shared >= 0.5 * min(a.end - a.start, span.end - span.start)
 
 
 def _filter_source(source: list[Observation], source_id: str | None) -> list[Observation]:
@@ -467,6 +501,12 @@ def _select_relevant_observations(
         )
         return inserted_sub, rel_src, inserted_sub, [], bool(inserted_sub)
 
+    if edit.kind is EditKind.REORDERED and edit.query is not None and edit.reference is not None:
+        rel_sub = _matching(submitted, edit.query, margin=_SEQUENCE_CONTEXT)
+        rel_src = _matching(scoped_source, edit.reference, margin=_SEQUENCE_CONTEXT)
+        sufficient = _shows_sequence(rel_sub, edit.query) and _shows_sequence(rel_src, edit.reference)
+        return rel_sub, rel_src, rel_sub, rel_src, sufficient
+
     use_sub_direct = edit.query is not None or edit.reference is None
     use_src_direct = edit.reference is not None or edit.query is None
     sub_direct = _matching(submitted, edit.query) if use_sub_direct else []
@@ -474,16 +514,8 @@ def _select_relevant_observations(
     rel_sub = _matching(submitted, edit.query, margin=SAMPLING_SECONDS) if use_sub_direct else []
     rel_src = _matching(scoped_source, edit.reference, margin=SAMPLING_SECONDS) if use_src_direct else []
 
-    if edit.kind is EditKind.REORDERED:
-        if edit.query is not None and edit.reference is not None:
-            sufficient = bool(sub_direct) and bool(src_direct)
-        elif edit.query is not None:
-            sufficient = bool(sub_direct)
-        elif edit.reference is not None:
-            sufficient = bool(src_direct)
-        else:
-            sufficient = bool(sub_direct) and bool(src_direct)
-        return rel_sub, rel_src, rel_sub, rel_src, sufficient
+    if edit.kind is EditKind.REORDERED:  # one position is unknown, so there is no order to compare
+        return rel_sub, rel_src, rel_sub, rel_src, False
 
     if edit.kind is EditKind.AUDIO_REPLACED:
         sufficient = any(o.kind in _AUDIO_KINDS for o in sub_direct + src_direct)
@@ -494,6 +526,12 @@ def _select_relevant_observations(
         return rel_sub, rel_src, rel_sub, rel_src, sufficient
 
     return rel_sub, rel_src, rel_sub, rel_src, bool(sub_direct or src_direct)
+
+
+def _shows_sequence(observations: list[Observation], span: Interval) -> bool:
+    """An order needs two passages: the one in `span` and something next to it."""
+    inside = [_shows(o, span) for o in observations]
+    return any(inside) and not all(inside)
 
 
 def _match_text(match: re.Match[str]) -> str:
@@ -509,9 +547,10 @@ def _extract_quotes_strict(text: str) -> list[str]:
 
 
 def _normalize_text(text: str) -> str:
-    cleaned = unicodedata.normalize("NFC", text)
-    cleaned = cleaned.replace("’", "'").replace("‘", "'").replace("“", '"').replace("”", '"')
-    return _NON_WORD.sub(" ", cleaned.casefold()).strip()
+    """`text` as space-separated tokens, equal only when the wording and its symbols are the same."""
+    folded = _INVISIBLE.sub("", unicodedata.normalize("NFC", text).translate(_FOLD))
+    words = _SEPARATORS.sub(" ", folded.casefold()).replace("?", " ? ")
+    return " ".join(_SPACED_PERCENT.sub("", words).split())
 
 
 def _append_run(texts: list[str], run: list[Observation]) -> None:
@@ -585,6 +624,20 @@ def _validate_quotations(
         )
 
 
+def _pair_agrees(pair: _SubtitlePair) -> bool:
+    speech, subtitle = (
+        _normalize_text(" ".join(o.text for o in side)) for side in (pair.speech, pair.subtitle)
+    )
+    return speech == subtitle
+
+
+def _same_wording(comparison: _SubtitleComparison, pair: _SubtitlePair) -> bool:
+    """Equal quotes are not enough: "I agree" can be cut out of both sides of a contradiction."""
+    return _pair_agrees(pair) and (
+        _normalize_text(comparison.speech_quote) == _normalize_text(comparison.subtitle_quote)
+    )
+
+
 def _validate_subtitle_answer(
     explanation: str,
     comparisons: list[_SubtitleComparison],
@@ -611,13 +664,10 @@ def _validate_subtitle_answer(
                 f"explain: Gemini subtitle quote not present in {comp.pair_id} subtitle: "
                 f"{comp.subtitle_quote!r}"
             )
-        if not comp.matches:
-            full_speech = _normalize_text(" ".join(o.text for o in pair.speech))
-            full_subtitle = _normalize_text(" ".join(o.text for o in pair.subtitle))
-            if speech_norm == subtitle_norm or full_speech == full_subtitle:
-                raise PerceptionError(
-                    f"explain: Gemini claimed a mismatch for identical speech and subtitle in {comp.pair_id}"
-                )
+        if not comp.matches and (speech_norm == subtitle_norm or _pair_agrees(pair)):
+            raise PerceptionError(
+                f"explain: Gemini claimed a mismatch for identical speech and subtitle in {comp.pair_id}"
+            )
 
     quotes = _extract_quotes_strict(explanation)
     if quotes:
@@ -639,7 +689,10 @@ def _format_subtitle_statement(
         pair = pairs_by_id[comp.pair_id]
         start = min(o.interval.start for o in pair.speech + pair.subtitle)
         end = max(o.interval.end for o in pair.speech + pair.subtitle)
-        verdict = "match" if comp.matches else "mismatch"
+        if not comp.matches:
+            verdict = "mismatch"
+        else:  # a paraphrase or translation may be fair, but only the model says so
+            verdict = "match" if _same_wording(comp, pair) else "match not verified"
         speech_q = " ".join(comp.speech_quote.split())
         subtitle_q = " ".join(comp.subtitle_quote.split())
         parts.append(f'[{start:.1f}-{end:.1f}s {verdict}: speech "{speech_q}" vs subtitle "{subtitle_q}"]')
