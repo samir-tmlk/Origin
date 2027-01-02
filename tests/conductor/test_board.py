@@ -28,7 +28,7 @@ def test_snapshot_publishes_states_but_never_logs_paths_or_errors(tmp_path):
     assert "SECRET" not in json.dumps(data) and "/Users" not in json.dumps(data)
     first = data["tasks"][0]
     assert (first["id"], first["name"], first["phase"], first["rejected"]) == ("T01", "Media", "build", 1)
-    assert data["running"] is False and len(data["tasks"]) == 14
+    assert data["running"] is False and len(data["tasks"]) == 17
 
 
 def test_publishing_replaces_a_branch_and_leaves_the_checkout_alone(tmp_path):

@@ -117,3 +117,30 @@ builder = "builder_core"
 core = true
 needs = ["T11"]
 paths = ["deploy/", "Dockerfile", ".dockerignore", "src/origin/api/", "tests/deploy/", "tests/api/"]
+
+[[task]]
+id = "T15"
+brief = "ops/tasks/T15-social-discovery.md"
+builder = "builder_core"
+core = true
+needs = ["T10"]
+paths = ["src/origin/discovery/", "tests/discovery/"]
+
+[[task]]
+id = "T16"
+brief = "ops/tasks/T16-context-diff-forensics.md"
+builder = "builder_core"
+core = true
+needs = ["T14", "T15"]
+paths = ["src/origin/orchestrator/", "tests/orchestrator/"]
+
+[[task]]
+id = "T17"
+brief = "ops/tasks/T17-context-diff-ui.md"
+builder = "builder_small"
+needs = ["T11", "T16"]
+paths = ["web/"]
+network = ["registry.npmjs.org"]
+test_first = false
+gate = ["npm --prefix web ci", "npm --prefix web run build"]
+gate_network = true
