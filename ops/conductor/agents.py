@@ -53,7 +53,11 @@ def command(spec, prompt, write, network, out_file, timeout_min):
 
 
 def run(spec, prompt, cwd: Path, write=False, network=(), timeout_min=45) -> Reply:
-    env = {k: v for k, v in os.environ.items() if not k.startswith("CLAUDE_CODE") and k != "CLAUDECODE"}
+    env = {
+        k: v for k, v in os.environ.items()
+        if not k.startswith(("CLAUDE_CODE", "ANTIGRAVITY_", "AGY_", "T3_", "T3CODE_"))
+        and k not in ("CLAUDECODE", "GEMINI_HOME")
+    }
     with tempfile.TemporaryDirectory() as tmp:
         out_file = str(Path(tmp) / "last.txt")
         argv, stdin = command(spec, prompt, write, list(network), out_file, timeout_min)
