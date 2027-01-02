@@ -25,6 +25,9 @@ def require_settings() -> None:
         os.environ[name] = os.environ.get(name, "").strip()  # a secret often ends in a line break
     if missing := [name for name in REQUIRED if not os.environ[name]]:
         sys.exit(f"Not starting: {', '.join(missing)} not set. The public demo must be able to call Gemini.")
+    # Cloud Run sets K_SERVICE. Files there belong to one instance, and a deployment overlaps with the last.
+    if os.environ.get("K_SERVICE") and not os.environ.get("ORIGIN_QUOTA_BUCKET", "").strip():
+        sys.exit("Not starting: ORIGIN_QUOTA_BUCKET not set. Without it, instances do not share daily limits.")
 
 
 class LimitBuilds:
@@ -40,7 +43,7 @@ class LimitBuilds:
         from starlette.concurrency import run_in_threadpool
         from starlette.responses import JSONResponse
 
-        from origin.api._public import Exhausted, address_of
+        from origin.api._public import Busy, Exhausted, address_of
 
         is_build = (
             scope["type"] == "http"
@@ -59,6 +62,8 @@ class LimitBuilds:
             await self.app(scope, receive, send)
         except Exhausted as error:
             await JSONResponse({"detail": str(error)}, 429)(scope, receive, send)
+        except Busy as error:  # the count could not be updated
+            await JSONResponse({"detail": str(error)}, 503)(scope, receive, send)
         finally:
             self.building -= 1
 
@@ -97,6 +102,7 @@ def create_service(*, data_dir: Path, media_dir: Path, web_dir: Path, **demo):
     from fastapi.staticfiles import StaticFiles
 
     from demo.server import create_demo
+    from origin.api._counts import counts_in
     from origin.api._public import Quota
 
     if not (web_dir / "index.html").is_file():
@@ -109,9 +115,8 @@ def create_service(*, data_dir: Path, media_dir: Path, web_dir: Path, **demo):
     investigations = app.state.investigations
     if missing := sorted(investigations.corpus.listed.keys() - investigations.corpus.files().keys()):
         raise RuntimeError(f"corpus videos are missing: {', '.join(missing)}")
-    builds = Quota(
-        data_dir / "montages-built.json", investigations.clock, BUILDS_PER_VISITOR, BUILDS_IN_TOTAL, "montages"
-    )
+    counts = counts_in("montages-built.json", data_dir)
+    builds = Quota(counts, investigations.clock, BUILDS_PER_VISITOR, BUILDS_IN_TOTAL, "montages")
     app.add_middleware(LimitBuilds, quota=builds, montages=data_dir / "demo" / "montages")
     app.add_middleware(ChunkLargeResponses)
     app.mount("/", StaticFiles(directory=web_dir, html=True))  # last: everything else goes first

@@ -60,17 +60,18 @@ The live app must stay up until **January 16** ([rules](../docs/hackathon.md)).
 | Control | Value | Past it |
 |---|---|---|
 | Maximum instances (`--max-instances`) | 1 | Requests wait or are refused |
-| Maximum upload size | 30 MB, also for a submitted URL | 413, or 422 for a URL |
+| Maximum upload size | 30 MB, also for a submitted URL | 413; 422 for a URL, whose download stops there |
 | Maximum video duration | 3 minutes | 422 |
 | Per-visitor daily limit on model calls | 60 (`VISITOR_CALLS`) | 429 until 00:00 UTC |
 | Global daily limit on model calls | 400 (`GLOBAL_CALLS`) | 429 for everyone until 00:00 UTC |
-| Montages built | 40 per visitor and 400 in total a day | 429 |
-| Work at once | 3 submissions being checked, 8 investigations running or queued, 3 montages | 503, try again |
+| Montages built | 40 per visitor and 400 in total a day | 429 until 00:00 UTC |
+| Work at once | 3 submissions being checked, 8 investigations being checked, queued or running, 3 montages | 503, try again |
 | Investigations expire | After 24 hours; earlier if uploads exceed 1 GB, oldest first | 404, and the files are deleted |
 
 Every call to Gemini is counted before it is made, and failed calls count too. Accepting a submission counts as its first
-call. An investigation that reaches the limit part way keeps its measured results and says what was not explained.
-Visitors behind one address, such as an office, share a limit.
+call; if that call is made only after 00:00 UTC, it is counted again, on the new day. An investigation that reaches the
+limit part way keeps its measured results and says what was not explained. Visitors behind one address, such as an
+office, share a limit.
 
 **Expected cost.** One instance with 2 vCPU and 8 GiB, always on, is about **$4.50 a day**, before a free tier worth about
 $5 a month: 86,400 s × (2 × $0.000018 + 8 × $0.000002), the us-central1
@@ -86,8 +87,11 @@ waits for the index to be built again.
 
 - One container serves the page, the API and the demo (`deploy/server.py`).
 - Files are kept in memory. A restart or a new deployment loses all investigations, including running ones. The
-  daily counts survive, in a storage bucket. They hold visitors' addresses, which are replaced the next day. For a
-  moment during a deployment, two instances may miss each other's counts.
+  daily counts survive, in a storage bucket. They hold visitors' addresses, which are replaced the next day.
+- During a deployment the old and the new instance run side by side for a moment. They share the daily counts: a count
+  is written only if nobody else has written since it was read, and otherwise worked out again. If the bucket cannot be
+  reached, no model is called. This was tested against a stand-in for Cloud Storage, not the real one. The limits on
+  work at once are per instance, so for that moment there can be twice as much.
 - Only the browser that submitted a video can open its investigation, by a cookie. Uploads are sent to Gemini.
 - Only corpus videos that the manifest lists under an open licence are in the image, searched and served.
 - Submitted URLs are refused if they lead to a private address, also after a redirect. The service runs as an account

@@ -6,7 +6,6 @@ import hashlib
 import hmac
 import ipaddress
 import json
-import os
 import re
 import secrets
 import shutil
@@ -16,6 +15,7 @@ from contextvars import ContextVar
 from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
+from typing import Protocol
 
 from starlette.datastructures import Headers, MutableHeaders
 from starlette.requests import cookie_parser
@@ -114,38 +114,53 @@ class Identify:
         await self.app(scope, receive, labelled)
 
 
-class Quota:
-    """Counts per visitor and in total for one UTC day, in a file so that a restart does not reset them.
+class Counts(Protocol):
+    """Where counts are kept. `update` lets nobody else change them between reading and writing."""
 
-    The file is read again for every call. If it cannot be read or written, nothing is allowed.
+    def read(self) -> dict: ...
+    def update(self, change: Callable[[dict], dict]) -> dict: ...
+
+
+class Quota:
+    """Counts per visitor and in total for one UTC day, kept where a restart does not reset them.
+
+    They are read again for every call. If they cannot be read or written, nothing is allowed.
     Only the current day is kept, so addresses are gone from it on the next.
     """
 
     def __init__(
-        self, file: Path, clock: Clock, per_visitor: int | None, in_total: int | None, unit: str = "model calls"
+        self,
+        counts: Counts,
+        clock: Clock,
+        per_visitor: int | None,
+        in_total: int | None,
+        unit: str = "model calls",
     ):
-        self.file = file
+        self.counts = counts
         self.clock = clock
         self.per_visitor = per_visitor
         self.in_total = in_total
         self.unit = unit
-        self._lock = threading.Lock()
-        file.parent.mkdir(parents=True, exist_ok=True)
-        self._write(self._today())  # a folder that cannot be written to should stop the start, not a visitor
+        counts.update(self._current)  # a place that cannot be written to should stop the start, not a visitor
+
+    def today(self) -> str:
+        return self.clock().astimezone(UTC).date().isoformat()
 
     def check(self, address: str) -> None:
         """Raise `Exhausted` if the next call would be over a limit."""
-        with self._lock:
-            self._require(self._today(), address)
+        self._require(self._current(self.counts.read()), address)
 
-    def spend(self, address: str) -> None:
-        """Count one call, or raise `Exhausted`. Call this before the call it pays for."""
-        with self._lock:
-            counts = self._today()
+    def spend(self, address: str) -> str:
+        """Count one call, or raise `Exhausted`. Call this before the call it pays for. Returns the day it
+        was counted on."""
+
+        def count(counts: dict) -> dict:
+            counts = self._current(counts)
             self._require(counts, address)
-            counts["total"] += 1
-            counts["visitors"][address] = counts["visitors"].get(address, 0) + 1
-            self._write(counts)
+            visitors = counts["visitors"] | {address: counts["visitors"].get(address, 0) + 1}
+            return {"day": counts["day"], "total": counts["total"] + 1, "visitors": visitors}
+
+        return self.counts.update(count)["day"]
 
     def _require(self, counts: dict, address: str) -> None:
         if self.in_total is not None and counts["total"] >= self.in_total:
@@ -156,32 +171,27 @@ class Quota:
             return
         raise Exhausted(f"the daily limit on {self.unit} {whose} is used up; it resets at 00:00 UTC")
 
-    def _today(self) -> dict:
-        day = self.clock().astimezone(UTC).date().isoformat()
-        try:
-            counts = json.loads(self.file.read_text(encoding="utf-8"))
-        except FileNotFoundError:
-            counts = {}
-        return counts if counts.get("day") == day else {"day": day, "total": 0, "visitors": {}}
-
-    def _write(self, counts: dict) -> None:
-        part = self.file.with_name(self.file.name + ".part")
-        part.write_text(json.dumps(counts), encoding="utf-8")
-        os.replace(part, self.file)
+    def _current(self, counts: dict) -> dict:
+        """These counts, or new ones if they are of an earlier day. Another instance whose clock is ahead
+        may have begun the next day already, which must not be undone."""
+        day = self.today()
+        return counts if counts.get("day", "") >= day else {"day": day, "total": 0, "visitors": {}}
 
 
 class Allowance:
-    """The model calls of one investigation. Its first was paid for when the submission was accepted."""
+    """The model calls of one investigation. Accepting the submission paid for its first, if that is made
+    on the same day: each day's limit covers every call made on that day."""
 
-    def __init__(self, quota: Quota, address: str):
+    def __init__(self, quota: Quota, address: str, paid_on: str | None):
         self.quota = quota
         self.address = address
-        self.prepaid = True
+        self._paid_on = paid_on
+        self._lock = threading.Lock()
 
     def spend(self) -> None:
-        if self.prepaid:
-            self.prepaid = False
-        else:
+        with self._lock:
+            paid_on, self._paid_on = self._paid_on, None
+        if paid_on is None or paid_on < self.quota.today():
             self.quota.spend(self.address)
 
 

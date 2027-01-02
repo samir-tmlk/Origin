@@ -18,7 +18,7 @@ from starlette.datastructures import MutableHeaders, UploadFile
 from origin.contracts import ConnectorPolicy, Investigation, LedgerEvent, Report, ports
 from origin.ledger import FIXTURE_DIGEST, Ledger, fold_report
 
-from . import _fixture, _media, _otio, _public, _run
+from . import _counts, _fixture, _media, _otio, _public, _run
 from ._guards import LimitBody, check_public_url
 
 DEFAULT_MAX_UPLOAD = 200 * 1024 * 1024
@@ -190,8 +190,9 @@ def create_app(
     - `max_upload_bytes` and `max_duration_seconds` for a submission, whether uploaded or fetched.
     - `visitor_daily_model_limit` and `global_daily_model_limit`: model calls per UTC day, by default from
       $ORIGIN_VISITOR_DAILY_MODEL_CALLS and $ORIGIN_GLOBAL_DAILY_MODEL_CALLS. They are counted in
-      `quota_dir`, by default $ORIGIN_QUOTA_DIR or else `data_dir`. A `pipeline` of your own is counted
-      only for the calls it makes through the roles it is given.
+      `quota_dir`, by default the Cloud Storage bucket $ORIGIN_QUOTA_BUCKET, the folder $ORIGIN_QUOTA_DIR
+      or else `data_dir`. Instances on several machines need the bucket to share their counts. A `pipeline`
+      of your own is counted only for the calls it makes through the roles it is given.
     - `private_investigations`: only the browser that submitted a video can open its investigation.
     - `investigation_ttl_seconds`: after this, an investigation is deleted with its upload. In public mode
       the oldest may be deleted earlier, to make room.
@@ -241,10 +242,8 @@ def create_app(
     ledger = ledger or Ledger(data_dir / "ledger.sqlite")
     quota = None
     if visitor_daily_model_limit is not None or global_daily_model_limit is not None:
-        folder = Path(quota_dir or os.environ.get("ORIGIN_QUOTA_DIR") or data_dir)
-        quota = _public.Quota(
-            folder / "model-calls.json", clock, visitor_daily_model_limit, global_daily_model_limit
-        )
+        counts = _counts.counts_in("model-calls.json", data_dir, quota_dir)
+        quota = _public.Quota(counts, clock, visitor_daily_model_limit, global_daily_model_limit)
     corpus = investigations = None
     if corpus_dir is not None or pipeline is not None:
         if fixture_mode:

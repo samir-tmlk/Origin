@@ -32,7 +32,6 @@ COPY --from=web /web/out ./web/out
 # A missing system library should fail the build, not the service.
 RUN .venv/bin/python -c 'import cv2, demo.server, origin.perception' && ffmpeg -version && ffprobe -version
 
-# deploy.sh gives this user the folder that holds the daily counts.
 RUN useradd --uid 1000 --create-home origin && install -d -o origin /data
 USER origin
 ENV PATH=/app/.venv/bin:$PATH PYTHONUNBUFFERED=1 ORIGIN_DATA_DIR=/data PORT=8080

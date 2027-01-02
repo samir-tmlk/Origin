@@ -3,9 +3,12 @@
 import hashlib
 import json
 import subprocess
+import tempfile
+from concurrent.futures import ThreadPoolExecutor
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
 
+import httpx
 import pytest
 from fastapi.testclient import TestClient
 
@@ -46,7 +49,7 @@ class Perceiver:
 
 @pytest.fixture(autouse=True)
 def no_settings(monkeypatch):
-    for name in (*GEMINI_SETTINGS, "ORIGIN_PUBLIC_MODE", "ORIGIN_QUOTA_DIR"):
+    for name in (*GEMINI_SETTINGS, "ORIGIN_PUBLIC_MODE", "ORIGIN_QUOTA_DIR", "ORIGIN_QUOTA_BUCKET"):
         monkeypatch.delenv(name, raising=False)
 
 
@@ -103,6 +106,48 @@ def test_a_visitor_is_refused_past_their_own_limit_and_others_are_not(tmp_path, 
         assert "00:00 UTC" in refused.json()["detail"]
         assert perceiver.calls == 1
         assert post(b, video, B).status_code == 202
+
+
+def test_everyone_is_refused_past_the_global_limit(tmp_path, video, monkeypatch):
+    monkeypatch.setenv("ORIGIN_GLOBAL_DAILY_MODEL_CALLS", "2")
+    clock, perceiver = Clock(), Perceiver()
+    app = public(tmp_path, watching(1), perceiver=perceiver, clock=clock)
+    with TestClient(app) as a, TestClient(app) as b, TestClient(app) as c:
+        assert post(a, video).status_code == post(b, video, B).status_code == 202
+        refused = post(c, video, {"X-Forwarded-For": "203.0.113.30"})
+        assert refused.status_code == 429 and "all visitors together" in refused.json()["detail"]
+        assert perceiver.calls == counted(tmp_path) == 2
+        clock.now += timedelta(days=1)
+        assert post(c, video).status_code == 202
+
+
+def test_the_global_limit_also_stops_calls_while_an_investigation_runs(tmp_path, video):
+    perceiver = Perceiver()
+    limits = {"global_daily_model_limit": 3, "visitor_daily_model_limit": 9}
+    app = public(tmp_path, watching(5), perceiver=perceiver, **limits)
+    with TestClient(app) as client:
+        run = post(client, video).json()["id"]
+        problems = client.get(f"/investigations/{run}").json()["unresolved"]
+    assert perceiver.calls == counted(tmp_path) == 3
+    assert len(problems) == 2 and "all visitors together" in problems[0]
+
+
+def test_a_call_made_after_midnight_counts_on_the_new_day(tmp_path, video):
+    """The submission is accepted on one day, and only gets its turn on the next."""
+    clock, perceiver = Clock(), Perceiver()
+    watch = watching(2)
+
+    def pipeline(file, sources, perceiver):
+        clock.now += timedelta(days=1)
+        return watch(file, sources, perceiver)
+
+    limits = {"global_daily_model_limit": 1, "visitor_daily_model_limit": 1}
+    app = public(tmp_path, pipeline, perceiver=perceiver, clock=clock, investigation_ttl_seconds=1e6, **limits)
+    with TestClient(app) as client:
+        run = post(client, video).json()["id"]
+        assert perceiver.calls == counted(tmp_path) == 1
+        assert len(client.get(f"/investigations/{run}").json()["unresolved"]) == 1
+        assert post(client, video).status_code == 429
 
 
 def test_an_investigation_cannot_go_past_the_limit_while_it_runs(tmp_path, video):
@@ -272,6 +317,180 @@ def test_a_fetched_video_is_held_to_the_same_limits(tmp_path, video, monkeypatch
         assert "limit is" in refused.text or "accepted size" in refused.text
         assert counted(tmp_path) == 0
         assert not fetched.exists() and not list((tmp_path / "uploads").iterdir())
+
+
+def test_an_upload_past_the_size_limit_is_refused(tmp_path, video):
+    app = public(tmp_path, watching(1), perceiver=Perceiver(), max_upload_bytes=len(video))
+    with TestClient(app) as client:
+        assert post(client, video).status_code == 202
+        assert post(client, video + b"\0").status_code == 413
+        assert post(client, video + bytes(1024 * 1024)).status_code == 413  # refused before it is read in full
+    assert counted(tmp_path) == 1
+
+
+def test_an_upload_past_the_duration_limit_is_refused(tmp_path, video):
+    """The clip lasts two seconds."""
+    for limit, status in ((2.5, 202), (1.5, 422)):
+        folder = tmp_path / str(status)
+        app = public(folder, watching(1), perceiver=Perceiver(), max_duration_seconds=limit)
+        with TestClient(app) as client:
+            answer = post(client, video)
+        assert answer.status_code == status, answer.text
+    assert "limit is" in answer.json()["detail"]
+    assert counted(folder) == 0 and not list((folder / "uploads").iterdir())
+
+
+def test_public_mode_has_limits_without_being_told_any(tmp_path):
+    runs = public(tmp_path, watching(1), perceiver=Perceiver()).state.investigations
+    assert (runs.limits.upload_bytes, runs.limits.duration) == (30 * 1024 * 1024, 180)
+    assert (runs.quota.per_visitor, runs.quota.in_total) == (60, 400)
+
+
+@pytest.mark.parametrize(
+    ("licence", "status"), [("CC0 1.0", 200), ("All rights reserved", 403), ("CC BY-NC 4.0", 403), (None, 403)]
+)
+def test_only_openly_licensed_sources_are_served(tmp_path, video, licence, status):
+    """Even if one got into a report and its file is there."""
+    app = public(tmp_path, watching(1), perceiver=Perceiver())
+    (tmp_path / "media").mkdir()
+    (tmp_path / "media" / "asset-film").write_bytes(video)
+    film = Source(
+        id="film", connector="local", first_observed_at=Clock()(), licence=licence, asset_id="asset-film"
+    )
+    with TestClient(app) as client:
+        run = post(client, video).json()["id"]
+        app.state.investigations.ledger.append(run, "source", film.model_dump(mode="json"))
+        served = client.get(f"/investigations/{run}/media/asset-film")
+    assert served.status_code == status
+    assert served.content == video if status == 200 else "openly licensed" in served.json()["detail"]
+
+
+class Body(httpx.SyncByteStream):
+    """Sends chunks for as long as somebody reads them, up to what the connector itself would allow."""
+
+    def __init__(self, chunk=bytes(1024), chunks=512 * 1024):
+        self.chunk, self.chunks, self.sent = chunk, chunks, 0
+
+    def __iter__(self):
+        for _ in range(self.chunks):
+            self.sent += len(self.chunk)
+            yield self.chunk
+
+
+@pytest.fixture
+def web(tmp_path, monkeypatch):
+    """Submits an address to an app that reaches this stand-in for the network. The connector is real."""
+    temporary = tmp_path / "temporary"
+    temporary.mkdir()
+    monkeypatch.setattr(tempfile, "tempdir", str(temporary))
+
+    def submit(respond, **options):
+        monkeypatch.setattr(httpx.HTTPTransport, "handle_request", lambda _, request: respond(request))
+        app = public(tmp_path, watching(1), perceiver=Perceiver(), **options)
+        with TestClient(app) as client:
+            url = [("url", (None, "https://93.184.216.34/a.mp4"))]
+            answer = client.post("/investigations", files=url, headers=A)
+        kept = [path for path in temporary.iterdir() if path.is_file()]
+        assert not kept and not app.state.investigations.active
+        return answer
+
+    return submit
+
+
+def test_a_download_stops_at_the_upload_limit(tmp_path, web):
+    limit = 64 * 1024
+    endless = Body()
+    refused = web(lambda _: httpx.Response(200, stream=endless), max_upload_bytes=limit)
+    assert refused.status_code == 422 and "too large" in refused.json()["detail"]
+    assert endless.sent <= limit + len(endless.chunk)
+    declared = Body()
+    headers = {"Content-Length": str(limit + 1)}
+    refused = web(lambda _: httpx.Response(200, stream=declared, headers=headers), max_upload_bytes=limit)
+    assert refused.status_code == 422 and declared.sent == 0
+    assert counted(tmp_path) == 0 and not (tmp_path / "uploads").exists()
+
+
+def test_a_download_cannot_unpack_to_more_than_was_sent(web):
+    packed = Body()
+    refused = web(lambda _: httpx.Response(200, stream=packed, headers={"Content-Encoding": "gzip"}))
+    assert refused.status_code == 422 and "compressed" in refused.json()["detail"]
+    assert packed.sent == 0
+
+
+def test_a_slow_download_is_given_up(web, monkeypatch):
+    monkeypatch.setattr(_app, "PUBLIC_DECODING", 0.0)
+    slow = Body()
+    refused = web(lambda _: httpx.Response(200, stream=slow))
+    assert refused.status_code == 422 and "took longer" in refused.json()["detail"]
+    assert slow.sent == len(slow.chunk)
+
+
+def test_a_download_within_the_limits_is_investigated(tmp_path, video, web):
+    accepted = web(lambda _: httpx.Response(200, stream=Body(video, 1)), max_upload_bytes=len(video))
+    assert accepted.status_code == 202, accepted.text
+    assert counted(tmp_path) == 1
+
+
+def test_a_limited_download_still_does_not_follow_to_a_private_address(web):
+    asked = []
+
+    def respond(request):
+        asked.append(request.url.host)
+        return httpx.Response(302, headers={"Location": "http://169.254.169.254/latest/meta-data/"})
+
+    refused = web(respond)
+    assert refused.status_code == 422 and "non-public" in refused.json()["detail"]
+    assert asked == ["93.184.216.34"]
+
+
+def submitting_meanwhile(app, video, monkeypatch, times):
+    """While a submission is being checked, another one is made, and so on. Returns all the answers, the
+    innermost first."""
+    answers = []
+    ingest = Media.ingest
+
+    def submit():
+        answer = post(TestClient(app), video)
+        answers.append(answer)
+
+    def ingest_later(self, file):
+        nonlocal times
+        if times:
+            times -= 1
+            with ThreadPoolExecutor(1) as other:
+                other.submit(submit).result(timeout=60)
+        return ingest(self, file)
+
+    monkeypatch.setattr(Media, "ingest", ingest_later)
+    submit()
+    return answers
+
+
+def test_the_last_place_is_given_to_only_one_of_several_submissions(tmp_path, video, monkeypatch):
+    app = public(tmp_path, lambda file, sources: decompile(file, {}))
+    runs = app.state.investigations
+    runs.active.update(f"run{i}" for i in range(_app.PUBLIC_WAITING - 1))
+    refused, accepted = submitting_meanwhile(app, video, monkeypatch, 1)
+    assert (refused.status_code, accepted.status_code) == (503, 202)
+    assert "waiting" in refused.json()["detail"]
+    assert len(runs.active) == _app.PUBLIC_WAITING - 1  # the accepted one has ended, and gave its place back
+    assert counted(tmp_path) == 1
+
+
+def test_only_so_many_submissions_are_checked_at_once(tmp_path, video, monkeypatch):
+    app = public(tmp_path, lambda file, sources: decompile(file, {}))
+    answers = submitting_meanwhile(app, video, monkeypatch, _app.PUBLIC_INTAKE)
+    assert [answer.status_code for answer in answers] == [503] + [202] * _app.PUBLIC_INTAKE
+    assert "being checked" in answers[0].json()["detail"]
+    assert not app.state.investigations.active
+
+
+def test_a_refused_submission_gives_its_place_back(tmp_path):
+    app = public(tmp_path, watching(1), perceiver=Perceiver())
+    with TestClient(app) as client:
+        for _ in range(_app.PUBLIC_WAITING + 1):
+            assert post(client, b"not a video").status_code == 422
+    assert not app.state.investigations.active
 
 
 def test_a_full_queue_refuses_instead_of_growing(tmp_path, video):

@@ -21,6 +21,7 @@ from typing import BinaryIO
 from origin.contracts import Investigation, Lead, LedgerEvent, Report, Source, ports
 from origin.ledger import fold_report
 
+from ._fetch import url_connector
 from ._public import Allowance, Busy, Metered, PrivateLedger, Quota, is_open_licence, visitor
 
 CLAIM_UNCHECKED = "The claim sent with the video was not checked: this pipeline does not examine claims."
@@ -96,6 +97,7 @@ class Job:
     without: tuple[str, ...]
     keep: bool  # False: the submission's own policy forbids storing it once the run has ended
     address: str | None = None  # whose daily limit its model calls count against
+    paid_on: str | None = None  # the day on which accepting it was counted as its first model call
 
 
 @dataclass(frozen=True)
@@ -104,9 +106,9 @@ class Limits:
 
     upload_bytes: int | None = None
     duration: float | None = None  # seconds
-    decoding: float | None = None  # seconds that each step of checking a submission may take
+    decoding: float | None = None  # seconds that downloading or a step of checking may take
     intake: int | None = None  # submissions being fetched or checked at once
-    waiting: int | None = None  # investigations queued or running at once
+    waiting: int | None = None  # investigations being taken in, queued or running at once
 
 
 class Investigations:
@@ -138,33 +140,42 @@ class Investigations:
         self.clock = clock
         self.private = ledger if isinstance(ledger, PrivateLedger) else None
         self.turn = threading.Lock()
-        self.active: set[str] = set()
+        self.active: set[str] = set()  # from before a submission is taken in until its run has ended
+        self._admitting = threading.Lock()
         self._taking_in = threading.Semaphore(limits.intake) if limits.intake else None
 
     @contextmanager
-    def _intake(self) -> Iterator[None]:
-        """Refuse rather than queue: whoever waits here holds a thread and a file."""
-        if self.limits.waiting is not None and len(self.active) >= self.limits.waiting:
-            raise Busy("too many investigations are waiting; try again in a few minutes")
-        if self._taking_in is None:
-            yield
-        elif not self._taking_in.acquire(blocking=False):
-            raise Busy("too many videos are being checked; try again in a moment")
-        else:
-            try:
-                yield
-            finally:
-                self._taking_in.release()
+    def _admit(self) -> Iterator[str]:
+        """The id of a new investigation, which has its place among the active ones from here on, and loses
+        it if the submission is not accepted after all. Refuse rather than queue: whoever waits here holds
+        a thread and a file."""
+        investigation_id = f"inv_{uuid.uuid4().hex}"
+        with self._admitting:  # so that no two take the last place
+            if self.limits.waiting is not None and len(self.active) >= self.limits.waiting:
+                raise Busy("too many investigations are waiting; try again in a few minutes")
+            self.active.add(investigation_id)
+        try:
+            if self._taking_in is None:
+                yield investigation_id
+            elif not self._taking_in.acquire(blocking=False):
+                raise Busy("too many videos are being checked; try again in a moment")
+            else:
+                try:
+                    yield investigation_id
+                finally:
+                    self._taking_in.release()
+        except BaseException:
+            self.active.discard(investigation_id)
+            raise
 
-    def _require_quota(self) -> str | None:
-        """The address whose limit an investigation would count against, if it has any calls left."""
+    def _require_quota(self) -> None:
+        """Refuse a visitor who has no model calls left before doing any work for them."""
         if self.quota is None:
-            return None
+            return
         sender = visitor()
         if sender is None:
             raise RuntimeError("model calls are limited per visitor, and there is none")
         self.quota.check(sender.address)
-        return sender.address
 
     def clean(self) -> None:
         """Delete private investigations that have expired."""
@@ -179,15 +190,20 @@ class Investigations:
         With a quota, accepting it counts as one model call, which pays for the first that the investigation
         makes. So submissions that never reach a model are limited too, and refused ones cost nothing.
         """
-        from origin.media import Media
-
-        address = self._require_quota()
+        self._require_quota()
         self.clean()
         without = tuple(dict.fromkeys(without))
         indexed = self.corpus.files() if without and self.corpus else {}
         if unknown := [name for name in without if name not in indexed]:
             raise Refused(f"not in the corpus: {', '.join(unknown)}")
-        investigation_id = f"inv_{uuid.uuid4().hex}"
+        with self._admit() as investigation_id:
+            return self._take_in(investigation_id, stream, claim, without, keep)
+
+    def _take_in(
+        self, investigation_id: str, stream: BinaryIO, claim: str | None, without: tuple[str, ...], keep: bool
+    ) -> Job:
+        from origin.media import Media
+
         folder = self.data_dir / "uploads" / investigation_id
         file = folder / "submission"
         given = {
@@ -197,14 +213,13 @@ class Investigations:
         }
         media = Media(**{name: value for name, value in given.items() if value is not None})
         try:
-            with self._intake():
-                folder.mkdir(parents=True)
-                with file.open("wb") as out:
-                    shutil.copyfileobj(stream, out)
-                try:
-                    asset = media.ingest(file)
-                except (ValueError, OSError) as error:
-                    raise Refused(f"this is not a video that can be examined: {reason(error)}") from error
+            folder.mkdir(parents=True)
+            with file.open("wb") as out:
+                shutil.copyfileobj(stream, out)
+            try:
+                asset = media.ingest(file)
+            except (ValueError, OSError) as error:
+                raise Refused(f"this is not a video that can be examined: {reason(error)}") from error
             investigation = Investigation(
                 id=investigation_id,
                 # Relative to the data directory: reports should not show where that is.
@@ -212,48 +227,45 @@ class Investigations:
                 state="queued",
                 created_at=self.clock(),
             )
+            address = paid_on = None
             if self.quota is not None:
-                self.quota.spend(address)
+                address = visitor().address
+                paid_on = self.quota.spend(address)
             opening: dict = {"investigation": investigation.model_dump(mode="json")}
             if claim:
                 opening["claim"] = claim
-            self.active.add(investigation_id)
             if self.private is not None:
                 sender = visitor()
                 self.private.open(investigation_id, sender.session if sender else None)
             self.ledger.append(investigation_id, "stage", opening)
         except BaseException:
-            self.active.discard(investigation_id)
             shutil.rmtree(folder, ignore_errors=True)
             if self.private is not None:
                 self.private.delete(investigation_id)
             raise
-        return Job(investigation, file, claim, without, keep, address)
+        return Job(investigation, file, claim, without, keep, address, paid_on)
 
     def receive_url(self, url: str, claim: str | None = None) -> Job:
         """Fetch a submitted address. The connector checks every address it connects to, and its policy
         decides whether the video may be kept after the run."""
-        from origin.discovery import UserURLConnector
-
         self._require_quota()  # before fetching anything
-        connector: ports.Connector = UserURLConnector()
-        path = None
-        try:
-            with self._intake():
+        self.clean()
+        connector = url_connector(self.limits.upload_bytes, self.limits.decoding)
+        with self._admit() as investigation_id:
+            path = None
+            try:
                 for source in connector.search(Lead(id="submission", kind="url", value=url)):
                     path = connector.fetch(source)
-        except Busy:
-            raise
-        except Exception as error:  # whatever stopped it, there is no video to examine
-            _log.info("could not fetch a submitted address", exc_info=True)
-            raise Refused(f"the address could not be fetched: {reason(error)}") from error
-        if path is None:
-            raise Refused("the address does not lead to a video file")
-        try:
-            with path.open("rb") as stream:
-                return self.receive(stream, claim, keep=connector.policy.may_persist)
-        finally:
-            path.unlink(missing_ok=True)
+            except Exception as error:  # whatever stopped it, there is no video to examine
+                _log.info("could not fetch a submitted address", exc_info=True)
+                raise Refused(f"the address could not be fetched: {reason(error)}") from error
+            if path is None:
+                raise Refused("the address does not lead to a video file")
+            try:
+                with path.open("rb") as stream:
+                    return self._take_in(investigation_id, stream, claim, (), connector.policy.may_persist)
+            finally:
+                path.unlink(missing_ok=True)
 
     def run(self, job: Job) -> None:
         investigation_id = job.investigation.id
@@ -280,7 +292,7 @@ class Investigations:
 
         options = dict(self.roles)
         if self.quota is not None:
-            allowance = Allowance(self.quota, job.address)
+            allowance = Allowance(self.quota, job.address, job.paid_on)
             options = {name: Metered(role, allowance) for name, role in options.items()}
         unchecked = []
         if job.claim and accepts(self.pipeline, "claim"):

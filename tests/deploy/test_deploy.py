@@ -62,6 +62,7 @@ def service(videos, tmp_path, monkeypatch):
         monkeypatch.setenv(name, "test")
     monkeypatch.setenv("ORIGIN_PUBLIC_MODE", "1")
     monkeypatch.delenv("ORIGIN_QUOTA_DIR", raising=False)
+    monkeypatch.delenv("ORIGIN_QUOTA_BUCKET", raising=False)
     web = tmp_path / "web"
     web.mkdir()
     (web / "index.html").write_text(PAGE)
@@ -114,6 +115,14 @@ def test_montages_are_limited_per_day_and_old_ones_make_room(service, tmp_path, 
     assert kept == [other.json()["id"]] and not set(kept) & set(ids)
 
 
+def test_montages_are_limited_for_all_visitors_together(service, monkeypatch):
+    monkeypatch.setattr(server, "BUILDS_IN_TOTAL", 1)
+    with TestClient(service()) as client:
+        assert client.post("/demo/montages", json=CLIPS).status_code == 201
+        other = client.post("/demo/montages", json=CLIPS, headers={"X-Forwarded-For": "203.0.113.1"})
+    assert other.status_code == 429 and "all visitors together" in other.json()["detail"]
+
+
 def test_too_many_montages_at_once_are_refused(service, monkeypatch):
     monkeypatch.setattr(server, "BUILDS_AT_ONCE", 0)
     with TestClient(service()) as client:
@@ -161,6 +170,17 @@ def test_the_startup_command_fails_without_a_setting(tmp_path, missing, value):
     )
     assert done.returncode != 0
     assert missing in done.stderr and "Traceback" not in done.stderr
+
+
+def test_on_cloud_run_the_daily_counts_must_be_shared():
+    """Instances overlap during a deployment, and do not see each other's files."""
+    env = {name: "test" for name in GEMINI_SETTINGS} | {"PATH": os.environ["PATH"], "K_SERVICE": "origin"}
+    done = subprocess.run(
+        [Path(sys.executable).resolve(), "-m", "deploy.server"],
+        cwd=ROOT, env=env, capture_output=True, text=True, timeout=30, check=False,
+    )  # fmt: skip
+    assert done.returncode != 0
+    assert "ORIGIN_QUOTA_BUCKET" in done.stderr and "Traceback" not in done.stderr
 
 
 def test_the_image_gets_what_the_dockerfile_copies():
@@ -241,11 +261,11 @@ def test_the_script_deploys_one_limited_instance(script):
         "--max-instances=1",
         "--set-secrets=GEMINI_API_KEY=origin-gemini-key:latest",
         "--service-account=origin-run@p.iam.gserviceaccount.com",
-        "ORIGIN_MODEL_PERCEPTION=see,ORIGIN_MODEL_REASONING=think,ORIGIN_QUOTA_DIR=/quota,",
+        "ORIGIN_MODEL_PERCEPTION=see,ORIGIN_MODEL_REASONING=think,ORIGIN_QUOTA_BUCKET=p-origin-quota,",
         ",ORIGIN_VISITOR_DAILY_MODEL_CALLS=7,ORIGIN_GLOBAL_DAILY_MODEL_CALLS=400",
-        "bucket=p-origin-quota",
     ):
         assert option in deployed
+    assert "gcloud storage buckets add-iam-policy-binding gs://p-origin-quota" in log
     assert log.index("deploy.media") < log.index("gcloud run deploy")
 
 

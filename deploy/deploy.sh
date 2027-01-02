@@ -33,7 +33,7 @@ BUCKET="$PROJECT-$SERVICE-quota"
 ACCOUNT="$SERVICE-run@$PROJECT.iam.gserviceaccount.com"
 PERCEPTION="$(setting ORIGIN_MODEL_PERCEPTION)"
 REASONING="$(setting ORIGIN_MODEL_REASONING)"
-SETTINGS="ORIGIN_MODEL_PERCEPTION=$PERCEPTION,ORIGIN_MODEL_REASONING=$REASONING,ORIGIN_QUOTA_DIR=/quota"
+SETTINGS="ORIGIN_MODEL_PERCEPTION=$PERCEPTION,ORIGIN_MODEL_REASONING=$REASONING,ORIGIN_QUOTA_BUCKET=$BUCKET"
 SETTINGS="$SETTINGS,ORIGIN_VISITOR_DAILY_MODEL_CALLS=$VISITOR_CALLS,ORIGIN_GLOBAL_DAILY_MODEL_CALLS=$GLOBAL_CALLS"
 
 for tool in gcloud git uv; do
@@ -79,7 +79,8 @@ uv sync -q
 uv run --no-sync python -m deploy.media "$STAGE/media"
 
 echo "Building and deploying"
-# One instance only: investigations live in its memory, so a second one would not know them.
+# One instance only: investigations live in its memory, so a second one would not know them. While a new
+# revision replaces the old one there are briefly two, which share the daily counts through the bucket.
 # Processor time is always allocated, because investigations go on after the response to a submission.
 gcloud run deploy "$SERVICE" --source="$STAGE" --project="$PROJECT" --region="$REGION" --quiet \
   --service-account="$ACCOUNT" \
@@ -89,8 +90,6 @@ gcloud run deploy "$SERVICE" --source="$STAGE" --project="$PROJECT" --region="$R
   --min-instances="${MIN_INSTANCES:-1}" \
   --execution-environment=gen2 --cpu="${CPU:-2}" --memory="${MEMORY:-8Gi}" --no-cpu-throttling --cpu-boost \
   --concurrency=80 --timeout=3600 \
-  --add-volume="name=quota,type=cloud-storage,bucket=$BUCKET,mount-options=uid=1000;gid=1000" \
-  --add-volume-mount="volume=quota,mount-path=/quota" \
   --set-env-vars="$SETTINGS"
 
 echo
