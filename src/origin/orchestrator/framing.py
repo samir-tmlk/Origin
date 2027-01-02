@@ -201,7 +201,7 @@ def _stretches(rows: list[int], fits: set[int], same_picture: set[int]) -> list[
     """Runs of stills that fit, first and last included.
 
     One still may fail to fit best at its own moment, as long as it does show the source's picture. A still
-    that shows something else ends the run, and so do two in a row that are not placed.
+    that fails verification ends the run, and so do two in a row that are not placed.
     """
     runs: list[list[int]] = []
     for i in rows:
@@ -235,14 +235,14 @@ def parts(
     duration: float,
     recognised: Callable[[float], bool],
 ) -> tuple[list[Part], list[float]]:
-    """A picture match without the stills that show something else, and the times of those.
+    """A picture match without the stills that could not be verified, and the times of those.
 
     `recognised` tells whether the frame hashes agree at a submission time. Where they do not, the pixels decide.
     """
     at, times = clock(lead), submission.times
     rows = [int(i) for i in np.flatnonzero((times >= lead.query.start) & (times < lead.query.end))]
-    foreign = [i for i in rows if not recognised(float(times[i]))]
-    if foreign:
+    unverified = [i for i in rows if not recognised(float(times[i]))]
+    if unverified:
         agreed = _registered(lead, submission, source, rows, lead.mirrored)
         view = agreed[0] if agreed else (0.0, 0.0, 1.0, 1.0)
 
@@ -252,23 +252,28 @@ def parts(
             others = (source.at(at(times[i]) + shift) for shift in (0.0, -1 / FPS, 1 / FPS))
             return any(o is not None and _correlation(frame, o, view) >= MIN_CORRELATION for o in others)
 
-        foreign = [i for i in foreign if not shown(i)]
-    if not foreign:
+        unverified = [i for i in unverified if not shown(i)]
+    if not unverified:
         return [Part(lead.query.start, lead.query.end, len(rows))], []
 
     found = []
-    for run in _stretches(rows, set(rows) - set(foreign), set()):
+    for run in _stretches(rows, set(rows) - set(unverified), set()):
         if len(run) < 2:  # a lone still between others is too little to claim
             continue
         start, end = _edges(times[run[0]], times[run[-1]], cuts, duration)
         start = lead.query.start if run[0] == rows[0] else max(start, lead.query.start)
         end = lead.query.end if run[-1] == rows[-1] else min(end, lead.query.end)
         found.append(Part(float(start), float(end), len(run)))
-    return found, [float(times[i]) for i in foreign]
+    return found, [float(times[i]) for i in unverified]
 
 
 def measure(
-    lead: Correspondence, submission: Stills, source: Stills, cuts: list[float], duration: float
+    lead: Correspondence,
+    submission: Stills,
+    source: Stills,
+    cuts: list[float],
+    duration: float,
+    source_duration: float,
 ) -> list[Framing]:
     """The stretches in which the picture is the source's, at the source clock of `lead`. Often none.
 
@@ -279,7 +284,14 @@ def measure(
     heard = lead.modality is Modality.AUDIO
     at = clock(lead)
     reach = REACH if heard else 0.0
-    inside = (submission.times >= lead.query.start - reach) & (submission.times < lead.query.end + reach)
+    # Map both file boundaries back onto the query clock. Neither a nearby
+    # still nor a cut after the last sample can extend the source.
+    rate = (lead.reference.end - lead.reference.start) / (lead.query.end - lead.query.start)
+    earliest = max(0.0, lead.query.start - lead.reference.start / rate)
+    latest = min(duration, lead.query.end + (source_duration - lead.reference.end) / rate)
+    inside = (submission.times >= max(earliest, lead.query.start - reach)) & (
+        submission.times < min(latest, lead.query.end + reach)
+    )
     rows = [int(i) for i in np.flatnonzero(inside) if source.at(at(submission.times[i])) is not None]
     core = {i for i in rows if lead.query.start <= submission.times[i] < lead.query.end}
     if len(core) < MIN_INFORMATIVE:
@@ -328,6 +340,9 @@ def measure(
         if not heard:
             start = lead.query.start if run[0] == ordered[0] else max(start, lead.query.start)
             end = lead.query.end if run[-1] == ordered[-1] else min(end, lead.query.end)
+        start, end = max(start, earliest), min(end, latest)
+        if end <= start:
+            continue
         found.append(
             Framing(
                 start=float(start),

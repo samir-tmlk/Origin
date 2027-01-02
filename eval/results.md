@@ -22,17 +22,19 @@ searches completed, with no partial reports. Segment F1 was zero for seeds 20004
 | Mean segment precision | 0.5731 |
 | Mean segment recall | 0.3471 |
 | Mean segment F1 | 0.4216 |
-| Median boundary error | 0.0150 s |
+| Median boundary error | 0.0120 s |
 | Pooled transformation F1 | 0.5000 |
-| Mean full-index latency | 7.00 s |
+| Mean full-index latency | 8.08 s |
 
-Nothing else was run beside it. Latency includes reading the sources the first time. Source recall@5, model
+The rerun after fixing missing hashes and source bounds reproduced the prior segment F1,
+transformation F1 and false attribution rate. Median boundary error fell from 0.0150 s to 0.0120 s.
+
+Tests ran concurrently for part of this run. Latency includes reading the sources the first time. Source recall@5, model
 tokens and API calls are not reported by the pipeline. It runs offline and calls no model.
 
 ### Edit detection
 
-The pooled transformation score leaves out removed spans. Two fewer of those were found than by the version
-before, which made two more such claims. The cause was not checked case by case.
+The pooled transformation score leaves out removed spans.
 
 | Edit | Hits | Predicted | Truth | F1 |
 | --- | ---: | ---: | ---: | ---: |
@@ -66,8 +68,9 @@ captioned ones. The low false attribution rate has to be read beside that low re
 No crop size or position is given to the detector. Where sound matches a source but the picture does not, the
 frames at that moment are registered by local features. The visible part of the source frame is whatever the
 registration measures, and is stored as `crop_region` in the evidence. The picture is attributed only if its
-pixels also fit that moment of the source better than the moments around it, and only for as long as they do: a
-still that shows something else ends the claim, even if the sound runs on.
+pixels also fit that moment of the source better than the moments around it, and only for as long as the comparison supports that claim.
+The measured interval is bounded by the submission and the indexed source, using the alignment to map
+the source boundaries onto the submission clock.
 
 A frozen picture does not count as fitting its moment, however different the footage around it in the source is:
 every still also has to fit better than the source half a second before and after. A second or more of frozen
@@ -75,9 +78,10 @@ picture at either end of a stretch is left out. Between moving stretches it is k
 
 ## Inserts inside a picture match
 
-Frame hashes that match on both sides of a short insert used to be joined into one match across it. Now every
-still inside a picture match has to show the source, by its hash or by its registered pixels. Where neither
-agrees, the match is split and the insert is left unattributed.
+A hash can verify a sampled submission still only at its own timestamp, within one microsecond.
+If the hash is absent or fails to match, the still goes through pixel comparison. Samples that fail
+both checks split the match. The evidence lists their times in `unverified_query_seconds`. This does
+not establish whether the footage changed. Another source needs its own match to receive attribution.
 
 Known limits:
 
@@ -109,11 +113,10 @@ of up to 0.25 s is still joined to its neighbour by the aligner, as its sampling
 ## Development on the tune split
 
 26 montages from 13 sources, seeds 10000-10025. The first two columns are early versions, without and with the
-registration step. The third claims only what it measured. The last also splits picture matches at inserts and
-discounts frozen pictures. Its two new limits were chosen after looking at this split and at synthetic clips, and were
-not changed after the scores below.
+registration step. The third limits claims to measured intervals. The fourth added insert and frozen-picture checks.
+All four runs predate the missing-hash and source-duration fixes. This split was not rerun for those fixes.
 
-| Metric | No registration | Registration | Measured extent | Current |
+| Metric | No registration | Registration | Measured extent | Insert checks |
 | --- | ---: | ---: | ---: | ---: |
 | Mean segment F1 | 0.5543 | 0.6601 | 0.6392 | 0.6443 |
 | Mean segment precision | not recorded | 0.7839 | 0.7210 | 0.7342 |

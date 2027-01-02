@@ -114,9 +114,8 @@ def _content_id(prefix: str, *parts: object) -> str:
 
 def _source_interval(start: float, end: float, lead: Correspondence) -> Interval:
     """Where the source is, by the clock of `lead`, over this stretch of the submission."""
-    rate = (lead.reference.end - lead.reference.start) / (lead.query.end - lead.query.start)
-    first = max(lead.reference.start + (start - lead.query.start) * rate, 0.0)
-    return Interval(start=first, end=first + (end - start) * rate)
+    at = clock(lead)
+    return Interval(start=max(at(start), 0.0), end=at(end))
 
 
 def _framing_evidence(
@@ -212,7 +211,9 @@ def _heard_out(
                 reference = _reference_sound(indexed[match.source_id])
             except (OSError, ValueError, RuntimeError) as error:
                 raise ValueError(f"source {match.source_id!r}: {error}") from error
-            if found := reach(match, heard, reference, submission.duration):
+            if found := reach(
+                match, heard, reference, submission.duration, indexed[match.source_id].duration
+            ):
                 match, proof = _extended(match, found, sources[match.source_id], submission)
                 evidence.append(proof)
         out.append(match)
@@ -236,7 +237,9 @@ def _recognised(
         if not len(times):
             return False
         i = int(np.abs(times - t).argmin())
-        if abs(times[i] - t) > 1 / FPS:
+        # Fingerprints carry frame timestamps in microseconds. A neighbouring
+        # hash says nothing about a still omitted by the hash quality filter.
+        if abs(times[i] - t) > 1e-6:
             return False
         near = np.flatnonzero(np.abs(reference_times - at(times[i])) <= 1.5 / FPS)
         return any((ours[i] ^ theirs[k]).bit_count() < SAME_PICTURE_BITS for k in near)
@@ -245,7 +248,7 @@ def _recognised(
 
 
 def _narrowed(
-    match: Correspondence, part: Part, foreign: list[float], source: Source, submission: MediaAsset
+    match: Correspondence, part: Part, unverified: list[float], source: Source, submission: MediaAsset
 ) -> tuple[Correspondence, Evidence]:
     """One part of an interrupted picture match, citing the match and the comparison that interrupted it."""
     match_id = _content_id("corr", match.id, part.start, part.end)
@@ -258,15 +261,15 @@ def _narrowed(
         "reference_seconds": [round(place.start, 4), round(place.end, 4)],
         "query_seconds_from_hashes": [round(match.query.start, 4), round(match.query.end, 4)],
         "matched_samples": part.stills,
-        "other_picture_at_query_seconds": [round(t, 4) for t in foreign],
+        "unverified_query_seconds": [round(t, 4) for t in unverified],
     }
     proof = Evidence(
         id=_content_id("ev", source.id, data),
         tier=Tier.MEASURED,
         producer="orchestrator",
         summary=(
-            f"picture {part.start:.2f}-{part.end:.2f}s shows {source.id}; elsewhere in the match at "
-            f"{match.query.start:.2f}-{match.query.end:.2f}s, {len(foreign)} samples show something else"
+            f"picture {part.start:.2f}-{part.end:.2f}s matches {source.id}. In the original interval "
+            f"{match.query.start:.2f}-{match.query.end:.2f}s, {len(unverified)} samples could not be verified against this source"
         ),
         data=data,
         created_at=datetime.now(UTC),
@@ -290,7 +293,7 @@ def _reframed(
 ) -> tuple[list[Correspondence], list[Evidence], dict[str, list[_Framed]]]:
     """Compare pictures locally wherever a match names a source and a time. Returns the matches that hold.
 
-    A picture match is split wherever it bridges something else, and what is left is measured to tell
+    A picture match is split wherever it contains unverified samples, and what is left is measured to tell
     whether it is cropped. Sound without a matching picture is only a lead: the picture is attributed if
     its own pixels agree, never because of the sound, and only for as long as they do.
     """
@@ -311,14 +314,14 @@ def _reframed(
     leads, evidence = [], []
     for match in seen:
         recognised = _recognised(match, query, prints[match.source_id])
-        kept, foreign = parts(
+        kept, unverified = parts(
             match, stills, pictures(match.source_id), cuts, submission.duration, recognised
         )
-        if not foreign:
+        if not unverified:
             leads.append(match)
             continue
         for part in kept:
-            narrowed, proof = _narrowed(match, part, foreign, sources[match.source_id], submission)
+            narrowed, proof = _narrowed(match, part, unverified, sources[match.source_id], submission)
             leads.append(narrowed)
             evidence.append(proof)
     standing = [*heard, *leads]
@@ -332,7 +335,9 @@ def _reframed(
     for lead in leads:
         reference = pictures(lead.source_id)
         aligned = list(lead.evidence_ids)
-        for framing in measure(lead, stills, reference, cuts, submission.duration):
+        for framing in measure(
+            lead, stills, reference, cuts, submission.duration, indexed[lead.source_id].duration
+        ):
             if lead.modality is Modality.VISUAL:
                 match_id = lead.id
             elif framing.located and framing.end - framing.start >= 1.0:

@@ -74,7 +74,7 @@ def test_insert_in_a_whole_picture_match_is_cut_out(sources, tmp_path, end, soun
         assert match.query.end <= 3.1 or match.query.start >= end - 0.1
         assert match.reference.start == pytest.approx(match.query.start + 1, abs=0.15)
         proofs = [e for e in report.evidence if e.id in match.evidence_ids]
-        assert any("other_picture_at_query_seconds" in e.data for e in proofs)
+        assert any("unverified_query_seconds" in e.data for e in proofs)
     assert not report.timeline.edits
     through_ledger(report)
 
@@ -185,3 +185,47 @@ def test_decoding_keeps_the_clock_of_the_file(sources, tmp_path):
     size = min(len(sound), len(reference))
     assert size > 3.5 * 16000
     assert np.abs(sound[:size] - reference[:size]).max() < 0.01
+
+
+def test_missing_hashes_do_not_hide_black_insert(sources, tmp_path):
+    query = tmp_path / "insert.mp4"
+    ffmpeg(
+        "-i", sources["one"], "-t", 4, "-an", "-vf",
+        "drawbox=color=black:t=fill:enable='gte(t,2)*lt(t,2.5)'", query,
+    )  # fmt: skip
+    report = decompile(query, {"one": sources["one"]})
+    pictures = [m for m in report.correspondences if m.modality is Modality.VISUAL]
+    assert len(pictures) == 2
+    assert seconds(pictures, 2, 2.5) <= 0.05
+    for match in pictures:
+        (proof,) = [
+            e
+            for e in report.evidence
+            if e.id in match.evidence_ids
+            and e.producer == "orchestrator"
+            and "unverified_query_seconds" in e.data
+        ]
+        assert proof.data["unverified_query_seconds"] == [2.0, 2.25]
+        assert "could not be verified" in proof.summary
+        assert "other_picture_at_query_seconds" not in proof.data
+    through_ledger(report)
+
+
+def test_audio_led_picture_stops_at_indexed_duration(sources, tmp_path):
+    reference, query = tmp_path / "short.mp4", tmp_path / "long.mp4"
+    ffmpeg("-i", sources["one"], "-t", 3.8, reference)
+    ffmpeg("-i", sources["one"], "-t", 5, "-vf", CROP, query)
+    duration = Media().ingest(reference).duration
+    report = decompile(query, {"short": reference})
+    (picture,) = [m for m in report.correspondences if m.modality is Modality.VISUAL]
+    assert picture.reference.end == pytest.approx(duration, abs=1e-6)
+    (audio,) = [m for m in report.correspondences if m.modality is Modality.AUDIO]
+    rate = (audio.reference.end - audio.reference.start) / (audio.query.end - audio.query.start)
+    expected_end = audio.query.start + (duration - audio.reference.start) / rate
+    assert picture.query.end == pytest.approx(expected_end)
+    assert all(m.reference.end <= duration + 1e-6 for m in report.correspondences)
+    (crop,) = [e for e in report.timeline.edits if e.kind is EditKind.CROPPED]
+    assert crop.reference.end <= duration + 1e-6
+    (proof,) = [e for e in report.evidence if e.id in picture.evidence_ids and "crop_region" in e.data]
+    assert proof.data["reference_seconds"][1] <= round(duration, 4)
+    through_ledger(report)

@@ -100,7 +100,9 @@ def compare(query: Spectrum, reference: Spectrum, t: float, clock: float, rate: 
     return (here, float(np.median(around))) if around else None
 
 
-def reach(match: Correspondence, query: Spectrum, reference: Spectrum, duration: float) -> Reach | None:
+def reach(
+    match: Correspondence, query: Spectrum, reference: Spectrum, duration: float, source_duration: float
+) -> Reach | None:
     """Move the ends of a sound match outwards for as long as the source's sound demonstrably goes on."""
     rate = (match.reference.end - match.reference.start) / (match.query.end - match.query.start)
     found: list[tuple[float, float]] = []
@@ -110,7 +112,7 @@ def reach(match: Correspondence, query: Spectrum, reference: Spectrum, duration:
             t = edge + k * STEP if direction > 0 else edge - (k + 1) * STEP
             clock = match.reference.start + (t - match.query.start) * rate
             result = None
-            if t >= 0 and t + STEP <= duration and clock >= 0:
+            if t >= 0 and t + STEP <= duration and clock >= 0 and clock + STEP * rate <= source_duration:
                 result = compare(query, reference, t, clock, rate)
             if result is None or result[0] < MIN_LIKENESS or result[0] - result[1] < MIN_GAIN:
                 return edge + direction * k * STEP
