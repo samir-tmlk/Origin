@@ -8,7 +8,7 @@ import json
 from typing import Literal
 
 from google.genai import types
-from pydantic import BaseModel
+from pydantic import BaseModel, ConfigDict
 
 from origin.contracts import Evidence, Finding, Status
 
@@ -28,6 +28,7 @@ _LOWER = {
 
 
 class _Answer(BaseModel):
+    model_config = ConfigDict(extra="forbid")
     verdict: Literal["upheld", "downgraded", "rejected"]
     status: Literal["supported", "partially_supported", "disputed", "insufficient_evidence"]
     reason: str

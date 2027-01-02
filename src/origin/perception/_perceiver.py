@@ -9,7 +9,7 @@ from pathlib import Path
 from typing import Annotated, Literal
 
 from google.genai import types
-from pydantic import BaseModel, BeforeValidator
+from pydantic import BaseModel, BeforeValidator, ConfigDict
 
 from origin.contracts import Interval, Lead, MediaAsset, Observation
 
@@ -41,6 +41,7 @@ Seconds = Annotated[float, BeforeValidator(seconds)]
 
 
 class _Row(BaseModel):
+    model_config = ConfigDict(extra="forbid")
     start: Seconds
     end: Seconds
     kind: Kind
@@ -48,6 +49,7 @@ class _Row(BaseModel):
 
 
 class _Answer(BaseModel):
+    model_config = ConfigDict(extra="forbid")
     observations: list[_Row]
 
 
