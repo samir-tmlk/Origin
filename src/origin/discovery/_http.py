@@ -2,7 +2,7 @@
 
 import ipaddress
 import socket
-from contextlib import contextmanager
+from contextlib import closing, contextmanager
 from pathlib import Path
 from tempfile import NamedTemporaryFile
 
@@ -59,21 +59,28 @@ def response_for(url: httpx.URL, *, domains=(), headers=None, redirects=0, body=
     method = "GET" if body is None else "POST"
     for hop in range(redirects + 1):
         address = public_address(url, domains=domains)
-        with (
-            httpx.Client(
-                transport=_Transport(address),
-                trust_env=False,
-                timeout=20,
-                headers={"User-Agent": "Origin/0.0 (video discovery)"},
-            ) as client,
-            client.stream(method, url, headers=headers, json=body) as response,
-        ):
-            if response.has_redirect_location and hop < redirects:
-                url = url.join(response.headers["location"])
-                continue
-            response.raise_for_status()
-            yield response
-            return
+        with httpx.Client(
+            transport=_Transport(address),
+            trust_env=False,
+            timeout=20,
+            headers={"User-Agent": "Origin/0.0 (video discovery)"},
+        ) as client:
+            request = client.build_request(method, url, headers=headers, json=body)
+            try:
+                with closing(client.send(request, stream=True)) as response:
+                    # A copy of the request, headers included. Redirects are followed here instead.
+                    response.next_request = None
+                    if response.has_redirect_location and hop < redirects:
+                        url = url.join(response.headers["location"])
+                        continue
+                    response.raise_for_status()
+                    yield response
+                    return
+            except BaseException:
+                # HTTPX errors carry the request, and the caller's headers may hold an API key.
+                for name in headers or ():
+                    request.headers[name] = "[redacted]"
+                raise
 
 
 def download(url: str, *, domains=()) -> Path | None:

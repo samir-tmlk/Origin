@@ -11,7 +11,7 @@ import pytest
 from PIL import Image
 
 from origin.contracts import Lead
-from origin.discovery import CloudVisionFrameConnector, FilmotConnector
+from origin.discovery import CloudVisionFrameConnector, FilmotConnector, YouTubeConnector
 
 
 def encode(format, size=(16, 16), color=(24, 96, 180)):
@@ -111,6 +111,49 @@ def test_failed_calls_use_up_the_quota(replay, tmp_path):
     with pytest.raises(RuntimeError, match="quota"):
         connector.search(frame_lead("frame.jpg"))
     assert len(calls) == connector.policy.daily_quota
+
+
+class BrokenStream(httpx.SyncByteStream):
+    def __iter__(self):
+        raise httpx.ReadError("fixture cut off")
+
+
+def refuse_connection():
+    raise httpx.ConnectError("fixture refused")
+
+
+FAILURES = {
+    "forbidden": lambda: httpx.Response(403, json={}),
+    "redirect": lambda: httpx.Response(302, headers={"Location": "/elsewhere"}),
+    "connection": refuse_connection,
+    "body": lambda: httpx.Response(200, stream=BrokenStream()),
+}
+
+
+@pytest.mark.parametrize("fail", FAILURES.values(), ids=FAILURES.keys())
+@pytest.mark.parametrize("service", ["filmot", "vision", "youtube"])
+def test_http_failures_do_not_carry_the_key(replay, tmp_path, monkeypatch, service, fail):
+    (tmp_path / "frame.jpg").write_bytes(JPEG)
+    connector, lead = {
+        "filmot": (FilmotConnector("fixture-key"), quote_lead()),
+        "vision": (CloudVisionFrameConnector(tmp_path, "fixture-key"), frame_lead("frame.jpg")),
+        "youtube": (YouTubeConnector("fixture-key"), quote_lead()),
+    }[service]
+    sent = []
+
+    def respond(self, request):
+        sent.append("fixture-key" in request.headers.values())
+        return fail()
+
+    monkeypatch.setattr(httpx.HTTPTransport, "handle_request", respond)
+    with pytest.raises(httpx.HTTPError) as caught:
+        connector.search(lead)
+    assert sent == [True]
+    requests = [caught.value.request]
+    if isinstance(caught.value, httpx.HTTPStatusError):
+        requests += [caught.value.response.request, caught.value.response.next_request]
+    for request in filter(None, requests):
+        assert "fixture-key" not in str(request.headers.raw)
 
 
 def test_malformed_key_is_refused_without_being_quoted(replay, tmp_path):
