@@ -12,6 +12,7 @@ import {
 import type { LedgerEvent, Report, Investigation } from "./contracts";
 import recording from "./fixture.json";
 import Results from "./results";
+import Demo, { describe, type Clip, type Montage } from "./demo";
 
 const offline = process.env.NEXT_PUBLIC_CONNECTED !== "yes";
 
@@ -60,7 +61,8 @@ function Ledger({ events }: { events: LedgerEvent[] }) {
           <time>{e.at.slice(11, 19)} UTC</time> <b>{e.kind}</b>{" "}
           {e.kind === "failure"
             ? [e.payload.component, e.payload.message].join(" · ")
-            : stateOf(e) || String(e.payload.id ?? "")}
+            : [stateOf(e), e.payload.note].filter(Boolean).join(" · ") ||
+              String(e.payload.id ?? "")}
         </li>
       ))}
     </ol>
@@ -75,6 +77,9 @@ export default function Home() {
   const [events, setEvents] = useState<LedgerEvent[]>([]);
   const [report, setReport] = useState<Report>();
   const [error, setError] = useState("");
+  const [step, setStep] = useState("");
+  const [montage, setMontage] = useState<Montage>();
+  const [leftOut, setLeftOut] = useState<string[]>([]);
   const stream = useRef<EventSource | null>(null);
   const heading = useRef<HTMLHeadingElement>(null);
   useEffect(() => () => stream.current?.close(), []);
@@ -82,69 +87,116 @@ export default function Home() {
     heading.current?.focus();
   }, [active, report]);
 
-  async function request(path: string, body?: FormData) {
+  async function request<T>(path: string, body?: FormData | object): Promise<T> {
     const response = await fetch(
       path,
-      body ? { method: "POST", body } : { cache: "no-store" },
+      !body
+        ? { cache: "no-store" }
+        : body instanceof FormData
+          ? { method: "POST", body }
+          : {
+              method: "POST",
+              body: JSON.stringify(body),
+              headers: { "Content-Type": "application/json" },
+            },
     );
     if (response.headers.get("X-Origin-Fixture") === "true") setFixture(true);
     if (!response.ok) {
       const info = await response.json().catch(() => null);
       throw Error(
-        info?.detail ||
-          "Investigation request failed (" + response.status + ")",
+        typeof info?.detail === "string"
+          ? info.detail
+          : "The request failed (" + response.status + ")",
       );
     }
     return response.json();
   }
   function fail(reason: unknown) {
     stream.current?.close();
+    setStep("");
     setError(
       reason instanceof Error ? reason.message : "Unable to read investigation",
     );
   }
-  async function investigate(e: FormEvent<HTMLFormElement>) {
+  function follow(run: Investigation) {
+    const path = "/investigations/" + encodeURIComponent(run.id);
+    const source = new EventSource(path + "/events");
+    stream.current = source;
+    source.onopen = () => setError("");
+    source.onerror = () =>
+      setError(
+        source.readyState === EventSource.CLOSED
+          ? "Ledger unavailable"
+          : "Ledger disconnected. Reconnecting…",
+      );
+    source.onmessage = async (message) => {
+      try {
+        const event: LedgerEvent = JSON.parse(message.data);
+        if (event.investigation_id !== run.id)
+          throw Error("Unexpected investigation ID");
+        if (event.payload.fixture === true) setFixture(true);
+        setEvents((previous) => [...previous, event]);
+        if (
+          event.kind === "stage" &&
+          ["complete", "partial", "failed"].includes(stateOf(event))
+        ) {
+          source.close();
+          setReport(await request<Report>(path));
+        }
+      } catch (reason) {
+        fail(reason);
+      }
+    };
+  }
+  /** Clear the last run, so that nothing of it is taken for the new one. */
+  async function begin(submit: () => Promise<Investigation>) {
+    stream.current?.close();
+    setActive(true);
+    setFixture(offline);
+    setEvents([]);
+    setReport(undefined);
+    setError("");
+    try {
+      const run = await submit();
+      setStep("");
+      follow(run);
+    } catch (reason) {
+      fail(reason);
+    }
+  }
+  function investigate(e: FormEvent<HTMLFormElement>) {
     e.preventDefault();
     const form = new FormData(e.currentTarget);
-    setActive(true);
     if (offline) {
+      setActive(true);
       setEvents(recording.events as LedgerEvent[]);
       return;
     }
     if (file) form.set("file", file);
-    try {
-      const run: Investigation = await request("/investigations", form);
-      const path = "/investigations/" + encodeURIComponent(run.id);
-      const source = new EventSource(path + "/events");
-      stream.current = source;
-      source.onopen = () => setError("");
-      source.onerror = () =>
-        setError(
-          source.readyState === EventSource.CLOSED
-            ? "Ledger unavailable"
-            : "Ledger disconnected. Reconnecting…",
-        );
-      source.onmessage = async (message) => {
-        try {
-          const event: LedgerEvent = JSON.parse(message.data);
-          if (event.investigation_id !== run.id)
-            throw Error("Unexpected investigation ID");
-          if (event.payload.fixture === true) setFixture(true);
-          setEvents((previous) => [...previous, event]);
-          if (
-            event.kind === "stage" &&
-            ["complete", "partial", "failed"].includes(stateOf(event))
-          ) {
-            source.close();
-            setReport(await request(path));
-          }
-        } catch (reason) {
-          fail(reason);
-        }
-      };
-    } catch (reason) {
-      fail(reason);
-    }
+    begin(() => {
+      setStep("Sending the video…");
+      return request("/investigations", form);
+    });
+  }
+  function search(built: Montage, without: string[]) {
+    setStep("Submitting the montage file…");
+    setLeftOut(without);
+    return request<Investigation>(
+      "/demo/montages/" + built.id + "/investigations",
+      { without },
+    );
+  }
+  function demonstrate(clips?: Clip[]) {
+    setMontage(undefined);
+    begin(async () => {
+      setStep("Building the montage…");
+      const recipe = clips
+        ? { clips }
+        : await request<{ clips: Clip[] }>("/demo/recipe", {});
+      const built = await request<Montage>("/demo/montages", recipe);
+      setMontage(built);
+      return search(built, []);
+    });
   }
 
   return (
@@ -216,16 +268,45 @@ export default function Home() {
               Investigate <ArrowRight size={18} />
             </button>
           </form>
+          {!offline && <Demo request={request} start={demonstrate} />}
         </main>
       ) : (
         <main>
           <h1 tabIndex={-1} ref={heading}>
             {report ? "Decompiled video" : "Investigation ledger"}
           </h1>
+          {step && <p role="status">{step}</p>}
           {error && <p role="alert">{error}</p>}
+          {montage && (
+            <details>
+              <summary>What was built, which Origin was not told</summary>
+              <ol>
+                {montage.clips.map((clip, i) => (
+                  <li key={i}>{describe(clip)}</li>
+                ))}
+              </ol>
+            </details>
+          )}
+          {montage && report && leftOut.length > 0 && (
+            <p>
+              Searched without {leftOut.join(", ")}.{" "}
+              <button onClick={() => begin(() => search(montage, []))}>
+                Search the whole corpus again
+              </button>
+            </p>
+          )}
           {report ? (
             <>
-              <Results report={report} offline={offline} fixture={fixture} />
+              <Results
+                report={report}
+                offline={offline}
+                fixture={fixture}
+                without={
+                  montage &&
+                  ((id) =>
+                    begin(() => search(montage, [...leftOut, id])))
+                }
+              />
               <details>
                 <summary>Investigation ledger</summary>
                 <Ledger events={events} />

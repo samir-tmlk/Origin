@@ -301,9 +301,102 @@ li b {
 [role="alert"] {
   color: #a12716;
 }
+ul {
+  list-style: none;
+  padding: 0;
+  margin: 0;
+}
+small {
+  color: #645f71;
+}
+.credit {
+  display: grid;
+  overflow-wrap: anywhere;
+}
+li .credit b {
+  min-width: 0;
+}
+.source {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 16px;
+}
+.source button,
+.actions button:not(.primary) {
+  border: 1px solid #ccc9d8;
+}
+button:disabled {
+  opacity: 0.45;
+  cursor: default;
+}
+.demo {
+  width: min(790px, 100%);
+  margin: 56px auto 0;
+}
+.demo > .primary {
+  margin: 20px auto;
+}
+.demo details {
+  text-align: left;
+}
+.demo details + details {
+  margin-top: 0;
+}
+.pick {
+  display: grid;
+  grid-template-columns: 180px minmax(0, 1fr) auto;
+  gap: 14px;
+  align-items: start;
+}
+.pick > div:not(.order) {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 8px 12px;
+}
+.pick label {
+  display: grid;
+  font-size: 13px;
+  color: #645f71;
+}
+.pick select,
+.pick input {
+  font: inherit;
+  font-size: 15px;
+  color: var(--ink);
+  background: white;
+  border: 1px solid #ccc9d8;
+  border-radius: 8px;
+  padding: 7px;
+  max-width: 220px;
+}
+.pick input {
+  width: 92px;
+}
+.order {
+  display: grid;
+}
+.order button {
+  padding: 8px;
+}
+.actions {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 10px;
+  padding: 16px 0;
+}
 @media (max-width: 680px) {
   header {
     height: 60px;
+  }
+  .pick {
+    grid-template-columns: minmax(0, 1fr) auto;
+  }
+  .pick video {
+    grid-column: 1 / -1;
+  }
+  .source {
+    flex-wrap: wrap;
   }
   main {
     width: 92%;

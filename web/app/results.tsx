@@ -1,6 +1,7 @@
 import { useEffect, useRef, useState } from "react";
 import { Pause, Play, X, BookOpen } from "lucide-react";
 import type { Report, Interval, Timeline, Block } from "./contracts";
+import { Credit } from "./demo";
 
 function clock(t: number) {
   const ms = Math.round(t * 1000);
@@ -150,6 +151,12 @@ function Compare({
             </div>
           )}
           {match && sourceError && <p role="alert">{sourceError}</p>}
+          {original && (
+            <small>
+              {original.publisher || "Author not recorded"} ·{" "}
+              {original.licence || "Licence not recorded"}
+            </small>
+          )}
         </section>
       </div>
       <div className="transport">
@@ -227,10 +234,13 @@ export default function Results({
   report,
   offline,
   fixture,
+  without,
 }: {
   report: Report;
   offline: boolean;
   fixture: boolean;
+  /** Search again with this source taken out of the corpus. Only the demo can. */
+  without?: (sourceId: string) => void;
 }) {
   const drawer = useRef<HTMLDialogElement>(null);
   const [claim, setClaim] = useState({ label: "", ids: [] as string[] });
@@ -239,6 +249,25 @@ export default function Results({
     drawer.current?.showModal();
   }
   const scope = report.searched_scope?.join(", ") || "No scope recorded";
+  const used = new Set(
+    report.timeline?.blocks.flatMap((b) => [b.source_id, b.audio_source_id]),
+  );
+  const found = report.sources?.filter((s) => used.has(s.id)) ?? [];
+  const others = report.sources?.filter((s) => !used.has(s.id)) ?? [];
+  const readings = report.findings?.filter((f) => f.interpretation) ?? [];
+  const models = new Set(
+    report.evidence
+      ?.map((e) => e.producer)
+      .filter((name) => name.startsWith("gemini")),
+  );
+  const credit = (s: (typeof found)[number]) => (
+    <Credit
+      title={s.title || s.id}
+      url={s.url}
+      author={s.publisher}
+      licence={s.licence}
+    />
+  );
   function row(label: string, ids: string[], key: string) {
     return (
       <button key={key} className="claim" onClick={() => inspect(label, ids)}>
@@ -262,6 +291,39 @@ export default function Results({
       ) : (
         <p>No timeline recorded</p>
       )}
+      {readings.length > 0 && (
+        <>
+          <h2>What the edits change</h2>
+          <p>
+            Interpretation by {[...models].join(", ") || "a model"}, not a
+            measurement.
+          </p>
+          {readings.map((f) =>
+            row(
+              f.status.replaceAll("_", " ") + " · " + f.statement,
+              f.evidence_ids,
+              "reading" + f.id,
+            ),
+          )}
+        </>
+      )}
+      {found.length > 0 && (
+        <>
+          <h2>Sources found</h2>
+          <ul>
+            {found.map((s) => (
+              <li key={s.id} className="source">
+                {credit(s)}
+                {without && (
+                  <button onClick={() => without(s.id)}>
+                    Search again without it
+                  </button>
+                )}
+              </li>
+            ))}
+          </ul>
+        </>
+      )}
       <h2>Edits and findings</h2>
       {report.timeline?.edits?.map((e, i) =>
         row(
@@ -277,16 +339,15 @@ export default function Results({
           "edit" + i,
         ),
       )}
-      {report.findings?.map((f) =>
-        row(
-          (f.interpretation ? "Interpretation · " : "") +
-            f.status.replaceAll("_", " ") +
-            " · " +
-            f.statement,
-          f.evidence_ids,
-          "finding" + f.id,
-        ),
-      )}
+      {report.findings
+        ?.filter((f) => !f.interpretation)
+        .map((f) =>
+          row(
+            f.status.replaceAll("_", " ") + " · " + f.statement,
+            f.evidence_ids,
+            "finding" + f.id,
+          ),
+        )}
       {report.edges?.map((edge, i) =>
         row(
           [
@@ -300,6 +361,29 @@ export default function Results({
       )}
       {report.unresolved?.map((item, i) =>
         row("Unresolved · " + item, [], "unresolved" + i),
+      )}
+      {!offline && report.timeline && (
+        <p>
+          <a
+            href={
+              "/investigations/" +
+              encodeURIComponent(report.investigation.id) +
+              "/export.otio"
+            }
+          >
+            Export the timeline for a video editor (OpenTimelineIO)
+          </a>
+        </p>
+      )}
+      {others.length > 0 && (
+        <details>
+          <summary>Searched without a match in the timeline: {others.length}</summary>
+          <ul>
+            {others.map((s) => (
+              <li key={s.id}>{credit(s)}</li>
+            ))}
+          </ul>
+        </details>
       )}
       <dialog ref={drawer} aria-labelledby="evidence">
         <button
