@@ -7,6 +7,7 @@ from functools import lru_cache
 from itertools import groupby
 from pathlib import Path
 from tempfile import TemporaryDirectory
+from typing import NamedTuple
 from uuid import uuid4
 
 import cv2
@@ -14,6 +15,7 @@ import numpy as np
 
 from origin.align import Aligner
 from origin.contracts import (
+    EPSILON,
     Block,
     Correspondence,
     EditKind,
@@ -33,10 +35,27 @@ from origin.contracts import (
 from origin.fingerprint import Fingerprinter, Index
 from origin.media import Media
 
-from .framing import FPS, SIDE, Framing, Stills, measure
+from .decode import Stills, read_sound, read_stills
+from .framing import Framing, measure
+from .sound import Reach, Spectrum, reach
 
 _media: ports.Media = Media()
 _printer: ports.Fingerprinter = Fingerprinter()
+
+
+class _Indexed(NamedTuple):
+    """The file a source ID stood for when it was indexed. Everything later must read that same file."""
+
+    path: Path
+    version: tuple[int, ...]
+    duration: float
+
+
+class _Framed(NamedTuple):
+    """A measured stretch of one picture match, and the evidence for it."""
+
+    framing: Framing
+    evidence_ids: list[str]
 
 
 def _version(path: Path) -> tuple[int, ...]:
@@ -54,27 +73,35 @@ def _reference(path: Path, version: tuple[int, ...]) -> tuple[MediaAsset, list[F
     return asset, prints
 
 
+def _require_same_file(source: _Indexed) -> None:
+    """Call after reading. Without this, another file's content could be cited under the indexed asset ID."""
+    if _version(source.path) != source.version:
+        raise ValueError(f"source changed after it was indexed: {source.path}")
+
+
 @lru_cache(maxsize=32)
-def _reference_stills(path: Path, version: tuple[int, ...]) -> Stills:
+def _reference_sound(source: _Indexed) -> Spectrum:
+    spectrum = Spectrum.of(read_sound(source.path, source.duration))
+    _require_same_file(source)
+    return spectrum
+
+
+@lru_cache(maxsize=32)
+def _reference_stills(source: _Indexed) -> Stills:
     """Frames of a source for local comparison, compressed: a corpus of raw frames would not fit in memory."""
-    asset, _ = _reference(path, version)
     times, packed = [], []
-    for time, frame in _media.frames(asset, fps=FPS, max_side=SIDE):
-        done, data = cv2.imencode(".jpg", cv2.cvtColor(frame, cv2.COLOR_BGR2GRAY), [cv2.IMWRITE_JPEG_QUALITY, 92])
+    for time, frame in read_stills(source.path, source.duration):
+        done, data = cv2.imencode(".jpg", frame, [cv2.IMWRITE_JPEG_QUALITY, 92])
         if not done:
-            raise ValueError(f"cannot keep a frame of {path}")
+            raise ValueError(f"cannot keep a frame of {source.path}")
         times.append(time)
         packed.append(data)
-    if _version(path) != version:
-        raise ValueError(f"source changed while reading frames: {path}")
+    _require_same_file(source)
     return Stills(np.array(times), lambda i: cv2.imdecode(packed[i], cv2.IMREAD_GRAYSCALE))
 
 
 def _submission_stills(asset: MediaAsset) -> Stills:
-    sampled = [
-        (time, cv2.cvtColor(frame, cv2.COLOR_BGR2GRAY))
-        for time, frame in _media.frames(asset, fps=FPS, max_side=SIDE)
-    ]
+    sampled = list(read_stills(Path(asset.path), asset.duration))
     return Stills(np.array([time for time, _ in sampled]), lambda i: sampled[i][1])
 
 
@@ -82,17 +109,18 @@ def _content_id(prefix: str, *parts: object) -> str:
     return f"{prefix}_{hashlib.sha256(json.dumps(parts).encode()).hexdigest()[:16]}"
 
 
-def _source_interval(framing: Framing, lead: Correspondence) -> Interval:
+def _source_interval(start: float, end: float, lead: Correspondence) -> Interval:
+    """Where the source is, by the clock of `lead`, over this stretch of the submission."""
     rate = (lead.reference.end - lead.reference.start) / (lead.query.end - lead.query.start)
-    start = max(lead.reference.start + (framing.start - lead.query.start) * rate, 0.0)
-    return Interval(start=start, end=start + (framing.end - framing.start) * rate)
+    first = max(lead.reference.start + (start - lead.query.start) * rate, 0.0)
+    return Interval(start=first, end=first + (end - start) * rate)
 
 
 def _framing_evidence(
     framing: Framing, match_id: str, source: Source, submission: MediaAsset, lead: Correspondence
 ) -> Evidence:
     region = [round(v, 4) for v in framing.region]
-    place = _source_interval(framing, lead)
+    place = _source_interval(framing.start, framing.end, lead)
     data = {
         "query_asset_id": submission.id,
         "reference_asset_id": source.asset_id,
@@ -128,13 +156,73 @@ def _overlap(a: Interval, b: Interval) -> float:
     return max(0.0, min(a.end, b.end) - max(a.start, b.start))
 
 
+def _extended(
+    match: Correspondence, found: Reach, source: Source, submission: MediaAsset
+) -> tuple[Correspondence, Evidence]:
+    """The sound match with its measured ends, citing both the landmarks and the comparison beyond them."""
+    match_id = _content_id("corr", match.id, found.start, found.end)
+    place = _source_interval(found.start, found.end, match)
+    data = {
+        "query_asset_id": submission.id,
+        "reference_asset_id": source.asset_id,
+        "from_correspondences": [match_id],
+        "query_seconds": [round(found.start, 4), round(found.end, 4)],
+        "reference_seconds": [round(place.start, 4), round(place.end, 4)],
+        "query_seconds_from_landmarks": [round(match.query.start, 4), round(match.query.end, 4)],
+        "matched_windows": found.windows,
+        "mean_correlation": round(found.likeness, 4),
+        "mean_correlation_nearby": round(found.likeness_nearby, 4),
+    }
+    proof = Evidence(
+        id=_content_id("ev", source.id, data),
+        tier=Tier.MEASURED,
+        producer="orchestrator",
+        summary=(
+            f"sound of {source.id} goes on to {found.start:.2f}-{found.end:.2f}s, beyond its landmarks "
+            f"at {match.query.start:.2f}-{match.query.end:.2f}s"
+        ),
+        data=data,
+        created_at=datetime.now(UTC),
+    )
+    changes = {
+        "id": match_id,
+        "query": Interval(start=found.start, end=found.end),
+        "reference": place,
+        "evidence_ids": [*match.evidence_ids, proof.id],
+    }
+    return match.model_copy(update=changes), proof
+
+
+def _heard_out(
+    submission: MediaAsset, indexed: dict[str, _Indexed], catalog: list[Source], matches: list[Correspondence]
+) -> tuple[list[Correspondence], list[Evidence]]:
+    """Take sound matches as far as the source's sound measurably goes on, and no further."""
+    if not any(match.modality is Modality.AUDIO for match in matches):
+        return matches, []
+    heard = Spectrum.of(read_sound(Path(submission.path), submission.duration))
+    sources = {source.id: source for source in catalog}
+    out, evidence = [], []
+    for match in matches:
+        if match.modality is Modality.AUDIO:
+            try:
+                reference = _reference_sound(indexed[match.source_id])
+            except (OSError, ValueError, RuntimeError) as error:
+                raise ValueError(f"source {match.source_id!r}: {error}") from error
+            if found := reach(match, heard, reference, submission.duration):
+                match, proof = _extended(match, found, sources[match.source_id], submission)
+                evidence.append(proof)
+        out.append(match)
+    return out, evidence
+
+
 def _reframed(
-    submission: MediaAsset, paths: dict[str, Path], catalog: list[Source], matches: list[Correspondence]
-) -> tuple[list[Correspondence], list[Evidence], dict[str, Framing]]:
+    submission: MediaAsset, indexed: dict[str, _Indexed], catalog: list[Source], matches: list[Correspondence]
+) -> tuple[list[Correspondence], list[Evidence], dict[str, list[_Framed]]]:
     """Compare pictures locally wherever a match names a source and a time.
 
     Sound without a matching picture is only a lead: the picture is attributed if its own pixels
-    agree, never because of the sound. Pictures that did match are measured to tell whether they are cropped.
+    agree, never because of the sound, and only for as long as they do. Pictures that did match are
+    measured to tell whether they are cropped.
     """
     seen = [m for m in matches if m.modality is Modality.VISUAL]
     leads = list(seen)
@@ -149,134 +237,103 @@ def _reframed(
     stills = _submission_stills(submission)
     cuts = [shot.interval.start for shot in _media.shots(submission)][1:]
     sources = {source.id: source for source in catalog}
-    added, evidence, framings = [], [], {}
+    added, evidence, framed = [], [], {}
     for lead in leads:
-        path = Path(paths[lead.source_id]).resolve()
         try:
-            reference = _reference_stills(path, _version(path))
+            reference = _reference_stills(indexed[lead.source_id])
         except (OSError, ValueError, RuntimeError) as error:
             raise ValueError(f"source {lead.source_id!r}: {error}") from error
-        framing = measure(lead, stills, reference, cuts, submission.duration)
-        if framing is None:
-            continue
-        if lead.modality is Modality.VISUAL:
-            match_id = lead.id
-        elif framing.located and framing.end - framing.start >= 1.0:
-            match_id = _content_id("corr", lead.id, framing.start, framing.end, framing.mirrored)
-        else:
-            continue
-        proof = _framing_evidence(framing, match_id, sources[lead.source_id], submission, lead)
-        evidence.append(proof)
-        framings[match_id] = framing
-        if lead.modality is Modality.VISUAL:
-            lead.evidence_ids.append(proof.id)
-            continue
-        added.append(
-            Correspondence(
-                id=match_id,
-                source_id=lead.source_id,
-                modality=Modality.VISUAL,
-                query=Interval(start=framing.start, end=framing.end),
-                reference=_source_interval(framing, lead),
-                speed=lead.speed,
-                mirrored=framing.mirrored,
-                score=round(min(framing.correlation * framing.matched / framing.compared, 1.0), 4),
-                evidence_ids=[proof.id],
+        aligned = list(lead.evidence_ids)
+        for framing in measure(lead, stills, reference, cuts, submission.duration):
+            if lead.modality is Modality.VISUAL:
+                match_id = lead.id
+            elif framing.located and framing.end - framing.start >= 1.0:
+                match_id = _content_id("corr", lead.id, framing.start, framing.end, framing.mirrored)
+            else:
+                continue
+            proof = _framing_evidence(framing, match_id, sources[lead.source_id], submission, lead)
+            evidence.append(proof)
+            if lead.modality is Modality.VISUAL:
+                lead.evidence_ids.append(proof.id)
+                framed.setdefault(match_id, []).append(_Framed(framing, [*aligned, proof.id]))
+                continue
+            framed[match_id] = [_Framed(framing, [proof.id])]
+            added.append(
+                Correspondence(
+                    id=match_id,
+                    source_id=lead.source_id,
+                    modality=Modality.VISUAL,
+                    query=Interval(start=framing.start, end=framing.end),
+                    reference=_source_interval(framing.start, framing.end, lead),
+                    speed=lead.speed,
+                    mirrored=framing.mirrored,
+                    score=round(min(framing.correlation * framing.matched / framing.compared, 1.0), 4),
+                    evidence_ids=[proof.id],
+                )
             )
-        )
-    return added, evidence, framings
+    return added, evidence, framed
 
 
 def _crops(
-    timeline: Timeline, matches: list[Correspondence], framings: dict[str, Framing]
+    timeline: Timeline, matches: list[Correspondence], framed: dict[str, list[_Framed]]
 ) -> list[EditOperation]:
-    """One edit for each cropped picture in the timeline, backed by its measured region."""
+    """One edit for each stretch of the timeline measured as cropped, reaching no further than the measurement."""
     by_id = {match.id: match for match in matches}
 
-    def cropped(block: Block) -> str | None:
-        return next((i for i in block.correspondence_ids if i in framings and framings[i].cropped), None)
+    def picture(block: Block) -> str | None:
+        return next((i for i in block.correspondence_ids if i in framed), None)
 
     edits = []
-    for match_id, run in groupby(timeline.blocks, cropped):
+    for match_id, run in groupby(timeline.blocks, picture):
         if match_id is None:
             continue
         run = list(run)
-        edits.append(
-            EditOperation(
-                kind=EditKind.CROPPED,
-                source_id=by_id[match_id].source_id,
-                query=Interval(start=run[0].query.start, end=run[-1].query.end),
-                reference=Interval(start=run[0].reference.start, end=run[-1].reference.end),
-                evidence_ids=by_id[match_id].evidence_ids,
+        for framing, evidence_ids in framed[match_id]:
+            start = max(run[0].query.start, framing.start)
+            end = min(run[-1].query.end, framing.end)
+            if not framing.cropped or end - start <= EPSILON:
+                continue
+            edits.append(
+                EditOperation(
+                    kind=EditKind.CROPPED,
+                    source_id=by_id[match_id].source_id,
+                    query=Interval(start=start, end=end),
+                    reference=_source_interval(start, end, by_id[match_id]),
+                    evidence_ids=evidence_ids,
+                )
             )
-        )
     return edits
 
 
-def _picture_blocks(timeline: Timeline, matches: list[Correspondence]) -> Timeline:
-    """Keep short unmatched sound edges from splitting one continuous picture.
-
-    Audio landmarks may end before the last frame. Preserve the exact measured
-    sound reference and its citation, and never bridge two sound matches.
-    """
-    visual = {c.id for c in matches if c.modality is Modality.VISUAL}
-
-    def picture(block: Block) -> set[str]:
-        return visual.intersection(block.correspondence_ids)
-
-    blocks = []
-    for ids, run in groupby(timeline.blocks, picture):
-        parts = list(run)
-        heard = [b for b in parts if b.audio_source_id is not None]
-        first, last = parts[0], parts[-1]
-        if len(ids) == 1 and len(parts) > 1 and len(heard) == 1:
-            sound = heard[0]
-            before = sound.query.start - first.query.start
-            after = last.query.end - sound.query.end
-            if max(before, after) <= 0.5 and before + after < sound.query.end - sound.query.start:
-                blocks.append(
-                    Block(
-                        query=Interval(start=first.query.start, end=last.query.end),
-                        source_id=sound.source_id,
-                        reference=Interval(start=first.reference.start, end=last.reference.end),
-                        audio_source_id=sound.audio_source_id,
-                        audio_reference=sound.audio_reference,
-                        correspondence_ids=sound.correspondence_ids,
-                    )
-                )
-                continue
-        # Require a second of independent support for audio-only claims.
-        # Shorter tails remain available in the raw correspondences.
-        for block in parts:
-            if (
-                block.source_id is None
-                and block.audio_source_id is not None
-                and block.query.end - block.query.start < 1.0
-            ):
-                block = Block(query=block.query)
-            blocks.append(block)
-    return Timeline(
-        submission_asset_id=timeline.submission_asset_id,
-        duration=timeline.duration,
-        blocks=blocks,
-        edits=timeline.edits,
-    )
+def _without_sound_tails(blocks: list[Block]) -> list[Block]:
+    """Require a second of support for sound without a picture. Shorter tails stay in the correspondences."""
+    return [
+        Block(query=block.query)
+        if block.source_id is None
+        and block.audio_source_id is not None
+        and block.query.end - block.query.start < 1.0
+        else block
+        for block in blocks
+    ]
 
 
 def _search(
     query: list[Fingerprint], sources: dict[str, Path], index: ports.Index, aligner: ports.Aligner
-) -> tuple[list[Source], list[Correspondence], list[Evidence]]:
+) -> tuple[dict[str, _Indexed], list[Source], list[Correspondence], list[Evidence]]:
     """Index every source, then align the submission with each candidate."""
+    indexed = {}
     catalog = []
     matches = []
     evidence = []
     for source_id, path in sources.items():
         path = Path(path).resolve()
         try:
-            asset, prints = _reference(path, _version(path))
+            version = _version(path)
+            asset, prints = _reference(path, version)
         except (OSError, ValueError, RuntimeError) as error:
             raise ValueError(f"source {source_id!r}: {error}") from error
         index.add(source_id, prints)
+        indexed[source_id] = _Indexed(path, version, asset.duration)
         catalog.append(
             Source(
                 id=source_id,
@@ -290,18 +347,20 @@ def _search(
         aligned, proofs = aligner.align(query, source_id, index.get(source_id))
         matches.extend(aligned)
         evidence.extend(proofs)
-    return catalog, matches, evidence
+    return indexed, catalog, matches, evidence
 
 
 def decompile(montage: Path, sources: dict[str, Path]) -> Report:
     """Search only the supplied files. Invalid media aborts the investigation."""
     started = datetime.now(UTC)
+    montage = Path(montage).resolve()
+    version = _version(montage)
     submission = _media.ingest(montage)
     aligner: ports.Aligner = Aligner()
     catalog = []
     matches = []
     evidence = []
-    framings = {}
+    framed = {}
     if sources:
         query = _printer.fingerprint(submission)
         # Mirroring changes only the picture. Keep one set of sound landmarks.
@@ -310,14 +369,18 @@ def decompile(montage: Path, sources: dict[str, Path]) -> Report:
         )
         with TemporaryDirectory(prefix="origin-index-") as folder:
             index: ports.Index = Index(folder)
-            catalog, matches, evidence = _search(query, sources, index, aligner)
-        added, measured, framings = _reframed(submission, sources, catalog, matches)
+            indexed, catalog, matches, evidence = _search(query, sources, index, aligner)
+        matches, measured = _heard_out(submission, indexed, catalog, matches)
+        evidence.extend(measured)
+        added, measured, framed = _reframed(submission, indexed, catalog, matches)
         matches.extend(added)
         evidence.extend(measured)
+    if _version(montage) != version:
+        raise ValueError(f"submission changed while it was being examined: {montage}")
 
     timeline, derived = aligner.reconstruct(submission, matches)
-    timeline = _picture_blocks(timeline, matches)
-    timeline.edits.extend(_crops(timeline, matches, framings))
+    timeline.blocks = _without_sound_tails(timeline.blocks)
+    timeline.edits.extend(_crops(timeline, matches, framed))
     timeline.edits.sort(key=lambda edit: edit.query.start)
     return Report(
         investigation=Investigation(

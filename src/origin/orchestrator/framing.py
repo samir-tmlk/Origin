@@ -3,25 +3,25 @@
 Whole-frame hashes miss a picture that was cropped or given bars. Where a match already says which moment of
 which source to look at, local features register the two frames and the pixels then confirm or refute it.
 No crop size or position is assumed: the visible region is whatever the registration measures.
+Where the picture stops being the source's, the result stops too, however well the sound runs on.
 """
 
-from collections.abc import Callable
 from dataclasses import dataclass
 
 import cv2
 import numpy as np
 
-from origin.contracts import Correspondence
+from origin.contracts import Correspondence, Modality
 
-FPS = 4.0  # stills compared per second
-SIDE = 320  # longer side of a still, in pixels
+from .decode import FPS, Stills
+
 REGISTERED = 10  # stills registered per stretch; the pixel check then uses all of them
 MIN_INLIERS = 12
 MAX_SHEAR = 0.03  # an edit crops and scales along the axes; anything else is a chance fit
 SAME_VIEW = 0.04  # of the source frame; registrations closer than this agree
 MIN_AGREEING = 3
 MIN_CORRELATION = 0.8
-MIN_HELD = 0.7  # share of the stretch in which the picture has to agree
+MIN_HELD = 0.7  # share of an uninterrupted stretch that has to fit best at its own moment
 NEARBY = (0.75, 1.0, 1.5, 2.0, 3.0)  # seconds either side at which the picture should fit worse
 MIN_GAIN = 0.01  # correlation
 MIN_INFORMATIVE = 4
@@ -32,23 +32,8 @@ View = tuple[float, float, float, float]  # left, top, right, bottom in source f
 
 
 @dataclass(frozen=True)
-class Stills:
-    """Grey frames of one file by time. `load` returns the frame at an index."""
-
-    times: np.ndarray
-    load: Callable[[int], np.ndarray]
-
-    def at(self, t: float) -> np.ndarray | None:
-        """The still nearest to `t`, if one was sampled there."""
-        if not len(self.times):
-            return None
-        i = int(np.abs(self.times - t).argmin())
-        return self.load(i) if abs(self.times[i] - t) <= 0.5 / FPS + 1e-6 else None
-
-
-@dataclass(frozen=True)
 class Framing:
-    """What was measured for one stretch of the submission."""
+    """What was measured for one uninterrupted stretch of the submission."""
 
     start: float
     end: float
@@ -161,22 +146,45 @@ def _correlation(query: np.ndarray, reference: np.ndarray, view: View) -> float:
 
 
 def _edges(first: float, last: float, cuts: list[float], duration: float) -> tuple[float, float]:
-    """Sampling finds an end only to one still; a detected cut in that gap says exactly where it is."""
-    step = 1 / FPS
-    start = next((c for c in cuts if first - step - 0.05 <= c <= first + 0.05), first)
-    end = next((c for c in cuts if last - 0.05 < c <= last + step + 0.05), last + step)
+    """Sampling finds an end only to one still; a detected cut in that gap says exactly where it is.
+
+    The still before `first` does not belong, and a cut is reported up to `late` after it happened. So a cut
+    just after that still may be where the other picture began, and must not hide it.
+    """
+    step, late = 1 / FPS, 0.05
+    start = max((c for c in cuts if first - step + late < c <= first + late), default=first)
+    end = min((c for c in cuts if last + 1e-6 < c <= last + step + late), default=last + step)
     return max(start, 0.0), min(end, duration)
+
+
+def _stretches(rows: list[int], fits: set[int], same_picture: set[int]) -> list[list[int]]:
+    """Runs of stills that fit, first and last included.
+
+    One still may fail to fit best at its own moment, as long as it does show the source's picture. A still
+    that shows something else ends the run, and so do two in a row that are not placed.
+    """
+    runs: list[list[int]] = []
+    for i in rows:
+        if i not in fits:
+            continue
+        previous = runs[-1][-1] if runs else None
+        if previous is not None and (i - previous == 1 or (i - previous == 2 and i - 1 in same_picture)):
+            runs[-1] += range(previous + 1, i + 1)
+        else:
+            runs.append([i])
+    return runs
 
 
 def measure(
     lead: Correspondence, submission: Stills, source: Stills, cuts: list[float], duration: float
-) -> Framing | None:
-    """Check the picture at the source clock of `lead`. None unless the two are the same picture.
+) -> list[Framing]:
+    """The stretches in which the picture is the source's, at the source clock of `lead`. Often none.
 
-    A lead from sound says nothing about the picture, so both orientations are tried and the
-    picture may run on a little past the sound. A lead from the picture fixes both.
+    A lead from sound says nothing about the picture, so both orientations are tried, every stretch has to
+    be placed by its own pixels, and the picture may run on a little past the sound. A lead from the
+    picture fixes orientation and time; only its framing is measured.
     """
-    heard = lead.modality == "audio"
+    heard = lead.modality is Modality.AUDIO
     rate = (lead.reference.end - lead.reference.start) / (lead.query.end - lead.query.start)
 
     def clock(t: float) -> float:
@@ -184,16 +192,17 @@ def measure(
 
     reach = REACH if heard else 0.0
     inside = (submission.times >= lead.query.start - reach) & (submission.times < lead.query.end + reach)
-    rows = [i for i in np.flatnonzero(inside) if source.at(clock(submission.times[i])) is not None]
-    core = [i for i in rows if lead.query.start <= submission.times[i] < lead.query.end]
+    rows = [int(i) for i in np.flatnonzero(inside) if source.at(clock(submission.times[i])) is not None]
+    core = {i for i in rows if lead.query.start <= submission.times[i] < lead.query.end}
     if len(core) < MIN_INFORMATIVE:
-        return None
+        return []
 
     def still(i: int, mirrored: bool) -> np.ndarray:
         frame = submission.load(i)
         return cv2.flip(frame, 1) if mirrored else frame
 
-    chosen = [core[k] for k in np.unique(np.linspace(0, len(core) - 1, REGISTERED).astype(int))]
+    ordered = sorted(core)
+    chosen = [ordered[k] for k in np.unique(np.linspace(0, len(ordered) - 1, REGISTERED).astype(int))]
     best = None
     for mirrored in (False, True) if heard else (lead.mirrored,):
         views = [_register(still(i, mirrored), source.at(clock(submission.times[i]))) for i in chosen]
@@ -201,49 +210,52 @@ def measure(
         if agreed and (best is None or agreed[2] > best[0][2]):
             best = agreed, mirrored
     if best is None:
-        return None
+        return []
     (view, spread, registered), mirrored = best
 
-    here, nearby = {}, {}
-    for i in rows:
+    def correlations(i: int, shifts: list[float]) -> list[float]:
         frame, t = still(i, mirrored), clock(submission.times[i])
-        here[i] = _correlation(frame, source.at(t), view)
-        others = [source.at(t + sign * shift) for shift in NEARBY for sign in (-1, 1)]
-        others = [_correlation(frame, other, view) for other in others if other is not None]
-        nearby[i] = float(np.median(others)) if others else here[i]
-    agrees = {i for i in rows if here[i] >= MIN_CORRELATION and here[i] >= nearby[i]}
-    within = [i for i in core if i in agrees]
-    if not within:
-        return None
-    first, last = within[0], within[-1]
-    if first == core[0]:
-        while first - 1 in agrees:
-            first -= 1
-    if last == core[-1]:
-        while last + 1 in agrees:
-            last += 1
-    span = [i for i in rows if first <= i <= last]
-    matched = [i for i in span if i in agrees]
-    if len(matched) < MIN_HELD * len(span):
-        return None
-    if heard:
-        start, end = _edges(submission.times[first], submission.times[last], cuts, duration)
-    else:
-        start, end = lead.query.start, lead.query.end
-        if len(matched) < MIN_HELD * len(core):
-            return None
-    return Framing(
-        start=float(start),
-        end=float(end),
-        mirrored=mirrored,
-        view=view,
-        spread=spread,
-        registered=registered,
-        compared=len(span),
-        matched=len(matched),
-        informative=sum(
-            nearby[i] <= here[i] - max(MIN_GAIN, 0.4 * (1 - here[i])) for i in matched
-        ),
-        correlation=float(np.mean([here[i] for i in matched])),
-        correlation_nearby=float(np.mean([nearby[i] for i in matched])),
-    )
+        others = (source.at(t + shift) for shift in shifts)
+        return [_correlation(frame, other, view) for other in others if other is not None]
+
+    here, nearby = {}, {}
+    fits, same_picture = set(), set()
+    for i in rows:
+        (here[i],) = correlations(i, [0.0])
+        around = correlations(i, [sign * shift for shift in NEARBY for sign in (-1, 1)])
+        nearby[i] = float(np.median(around)) if around else here[i]
+        if here[i] >= MIN_CORRELATION:
+            same_picture.add(i)
+            if here[i] >= nearby[i] or not heard:
+                fits.add(i)
+        # At a cut inside the source, the nearest still can lie on the other side of it.
+        elif max(correlations(i, [-1 / FPS, 1 / FPS]), default=0.0) >= MIN_CORRELATION:
+            same_picture.add(i)
+
+    found = []
+    for run in _stretches(rows, fits, same_picture):
+        matched = [i for i in run if i in fits]
+        if not core.intersection(run) or len(matched) < max(MIN_INFORMATIVE, MIN_HELD * len(run)):
+            continue
+        start, end = _edges(submission.times[run[0]], submission.times[run[-1]], cuts, duration)
+        if not heard:
+            start = lead.query.start if run[0] == ordered[0] else max(start, lead.query.start)
+            end = lead.query.end if run[-1] == ordered[-1] else min(end, lead.query.end)
+        found.append(
+            Framing(
+                start=float(start),
+                end=float(end),
+                mirrored=mirrored,
+                view=view,
+                spread=spread,
+                registered=registered,
+                compared=len(run),
+                matched=len(matched),
+                informative=sum(
+                    nearby[i] <= here[i] - max(MIN_GAIN, 0.4 * (1 - here[i])) for i in matched
+                ),
+                correlation=float(np.mean([here[i] for i in matched])),
+                correlation_nearby=float(np.mean([nearby[i] for i in matched])),
+            )
+        )
+    return found
