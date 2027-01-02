@@ -274,6 +274,28 @@ def test_subtitles_are_checked_where_the_wording_differs(observations, differing
         assert [e.tier for e in result.evidence] == [Tier.OBSERVED]
 
 
+@pytest.mark.parametrize("speech", [(0, 2), (1.7, 3.5)])
+@pytest.mark.parametrize("ending", ["not go", "go"])
+def test_split_subtitles_just_beside_speech_are_checked_together(speech, ending):
+    models = Models(
+        submitted=[
+            seen(*speech, "speech", "we will not go"),
+            seen(0, 1.5, "subtitle", "we will"),
+            seen(2.2, 3.5, "subtitle", ending),
+        ]
+    )
+    result = models.run(timeline())
+    assert not result.unresolved
+    if ending == "not go":
+        assert not result.findings and not models.explained and not models.challenged
+    else:
+        ((_, compared, _),) = models.explained
+        ((_, [reading]),) = models.challenged
+        expected = ["we will", "we will not go", ending]
+        assert [o.text for o in compared] == expected
+        assert [o["text"] for o in reading.data["observations"]] == expected
+
+
 def test_unpaired_subtitles_are_retained_without_claiming_a_mismatch():
     models = Models(
         submitted=[

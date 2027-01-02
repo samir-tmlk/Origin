@@ -5,6 +5,7 @@ what is cited; an explanation is published only after the Skeptic has challenged
 interpreted is listed with the reason, so a missing explanation never looks like a harmless edit.
 """
 
+from bisect import bisect_left
 from collections.abc import Callable
 from dataclasses import dataclass, field
 from datetime import UTC, datetime
@@ -315,15 +316,37 @@ def _compare_subtitles(submitted: list[Observation]) -> tuple[list[Observation],
         else:
             groups.append([observation])
 
+    # Attach a fragment lacking a counterpart to the nearest actual speech or
+    # subtitle, even when that counterpart already overlaps another fragment.
+    # Measure from the opposite kind only so captions cannot extend NEAR in a chain.
+    spans = [
+        {kind: _span([o for o in group if o.kind == kind]) for kind in {o.kind for o in group}}
+        for group in groups
+    ]
+    positions = {kind: [i for i, span in enumerate(spans) if kind in span] for kind in ("speech", "subtitle")}
+    ends = list(range(len(groups)))
+    for i, span in enumerate(spans):
+        if len(span) == 2:
+            continue
+        other = "speech" if "subtitle" in span else "subtitle"
+        candidates = positions[other]
+        at = bisect_left(candidates, i)
+        nearby = candidates[max(0, at - 1) : at + 1]
+        if not nearby:
+            continue
+        fragment = next(iter(span.values()))
+        gap, j = min((_gap(fragment, spans[j][other]), j) for j in nearby)
+        if gap <= NEAR:
+            left, right = sorted((i, j))
+            ends[left] = max(ends[left], right)
+
     paired: list[list[Observation]] = []
-    for group in groups:
-        # Rough times can put a subtitle just beside its speech.
-        before = {o.kind for o in paired[-1]} if paired else set()
-        kinds = {o.kind for o in group}
-        if len(before) == len(kinds) == 1 and before != kinds and _gap(_span(paired[-1]), _span(group)) <= NEAR:
-            paired[-1].extend(group)
-        else:
-            paired.append(group)
+    end = -1
+    for i, group in enumerate(groups):
+        if i > end:
+            paired.append([])
+        paired[-1].extend(group)
+        end = max(end, ends[i])
     differing = []
     unpaired = []
     for group in paired:
