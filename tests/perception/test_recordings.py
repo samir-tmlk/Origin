@@ -1,10 +1,10 @@
 """Replay of captured Gemini responses, and the one way to capture them.
 
 A file in `recordings/` is a real response, saved unedited with the model, the time and the request that
-produced it (the video bytes are left out). Never write or edit one by hand. While a recording is missing,
-its replay test skips and says so. To capture all of them (four calls, needs GEMINI_API_KEY):
+produced it (the video bytes are left out). Never write or edit one by hand. Offline replay requires
+all four recordings. To refresh them (four calls, needs GEMINI_API_KEY):
 
-    ORIGIN_RECORD_GEMINI=1 uv run pytest tests/perception/test_recordings.py -rs
+    ORIGIN_RECORD_GEMINI=1 uv run pytest tests/perception/test_recordings.py -k test_capture -rs
 """
 
 import json
@@ -114,26 +114,35 @@ def _record(monkeypatch, path: Path) -> None:
         monkeypatch.setattr(http.Client, "send", recording(http.Client.send))
 
 
-def _save(path: Path, request, response) -> None:
+def _request_body(request) -> dict:
     body = json.loads(request.content)
     for content in body["contents"]:
         for part in content["parts"]:
             if "inlineData" in part:
                 part["inlineData"]["data"] = "[video bytes left out]"
+    return body
+
+
+def _save(path: Path, request, response) -> None:
     saved = {
         "kind": KIND,
         "recorded_at": datetime.now(UTC).isoformat(timespec="seconds"),
         "model": request.url.path.rsplit("/", 1)[1].removesuffix(":generateContent"),
-        "request": body,
+        "request": _request_body(request),
         "response": response.json(),
     }
     path.parent.mkdir(exist_ok=True)
     path.write_text(json.dumps(saved, indent=2, ensure_ascii=False) + "\n")
 
 
-def _answer_with(monkeypatch, body: dict) -> None:
+def _answer_with(monkeypatch, body: dict, expected_request: dict | None = None) -> None:
     def answering(http):
-        return lambda client, request, **kwargs: http.Response(200, request=request, json=body)
+        def send(client, request, **kwargs):
+            if expected_request is not None:
+                assert _request_body(request) == expected_request
+            return http.Response(200, request=request, json=body)
+
+        return send
 
     for http in _http_clients():
         monkeypatch.setattr(http.Client, "send", answering(http))
@@ -142,7 +151,7 @@ def _answer_with(monkeypatch, body: dict) -> None:
 def _replay(monkeypatch, path: Path) -> None:
     saved = json.loads(path.read_text())
     assert saved["kind"] == KIND
-    _answer_with(monkeypatch, saved["response"])
+    _answer_with(monkeypatch, saved["response"], saved["request"])
     monkeypatch.setenv("GEMINI_API_KEY", "offline-replay-key")
     monkeypatch.setenv("ORIGIN_MODEL_PERCEPTION", saved["model"])
     monkeypatch.setenv("ORIGIN_MODEL_REASONING", saved["model"])
@@ -169,10 +178,7 @@ def test_capture(name, tmp_path, monkeypatch):
 
 @pytest.mark.parametrize("name", SCENARIOS)
 def test_replay(name, tmp_path, monkeypatch):
-    path = RECORDINGS / f"{name}.json"
-    if not path.exists():
-        pytest.skip(f"no Gemini response has been captured for {name}; see this file's docstring")
-    _replay(monkeypatch, path)
+    _replay(monkeypatch, RECORDINGS / f"{name}.json")
     SCENARIOS[name](tmp_path)
 
 
