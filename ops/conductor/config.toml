@@ -14,7 +14,7 @@ astra  = { cli = "codex",  model = "gpt-6.3-astra",     effort = "medium" }
 [roles]
 builder_core    = ["opus", "astra"]
 builder_small   = ["sonnet", "opus", "astra"]
-builder_gemini  = ["neon", "sonnet", "opus"]
+builder_gemini  = ["neon", "sonnet", "opus", "astra"]
 test_writer     = ["neon", "astra", "sonnet"]
 reviewer        = ["neon", "astra", "sonnet"]
 second_reviewer = ["astra", "neon", "opus"]

@@ -11,6 +11,7 @@ The page is public: only task states, model names, counts and times leave this m
 import fcntl
 import json
 import os
+import re
 import shlex
 import subprocess
 import sys
@@ -73,13 +74,19 @@ def snapshot(root: Path) -> dict:
         {"kept": bool(x.get("kept")), **{k: v for k, v in (x.get("after") or {}).items() if isinstance(v, int | float)}}
         for x in json_lines(read(run_dir / "experiments.jsonl"))
     ]
+    known = {t["id"] for t in tasks} | {"publish"}
+    active = {t["id"] for t in tasks if t["phase"] in ("tests", "build", "review")}
     parked = [t["id"] for t in tasks if t["phase"] == "parked"]
-    asked = [e["task"] for e in log if e.get("event") == "needs_human"]
+    inbox = [
+        task_id
+        for task_id in re.findall(r"^##\s+([A-Za-z0-9_-]+)\b", read(run_dir / "INBOX.md"), re.MULTILINE)
+        if task_id in known and task_id not in active
+    ]
     return {
         "updated": datetime.now(UTC).isoformat(timespec="seconds"),
         "running": alive(run_dir),
         "tasks": tasks,
-        "needs_you": sorted(set(parked + asked[-3:])),
+        "needs_you": sorted(set(parked + inbox)),
         "events": events,
         "experiments": scores[-20:],
     }
