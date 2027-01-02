@@ -1,7 +1,8 @@
-"""Decompilation against an explicitly supplied local corpus, then interpretation of what was measured."""
+"""Measures a submission against source files. `decompile` stops at the files it is given; `investigate` goes on
+to look for what is missing. Both have models interpret what was measured."""
 
 import os
-from collections.abc import Callable
+from collections.abc import Callable, Sequence
 from datetime import UTC, datetime
 from functools import lru_cache
 from itertools import groupby
@@ -35,17 +36,25 @@ from origin.contracts import (
 from origin.fingerprint import Fingerprinter, Index
 from origin.media import Media
 
+from .budget import Budget, BudgetSpent, Meter, MeteredInterpreter, MeteredPerceiver, MeteredSkeptic
 from .decode import FPS, Stills, cut, read_sound, read_stills
 from .framing import Framing, Part, clock, measure, parts
 from .ids import content_id
 from .interpret import Interpretation, Roles, failure_reason, interpret, not_interpreted
+from .loop import Search, attributions
+from .record import Record
 from .sound import Reach, Spectrum, reach
+
+__all__ = ["Budget", "decompile", "investigate"]
 
 SAME_PICTURE_BITS = 48  # of 256; frame hashes this close show the same picture, unrelated ones differ in about 128
 GEMINI_SETTINGS = ("GEMINI_API_KEY", "ORIGIN_MODEL_PERCEPTION", "ORIGIN_MODEL_REASONING")
 
 _media: ports.Media = Media()
 _printer: ports.Fingerprinter = Fingerprinter()
+
+# Asked before each step, with the sources it is about. True if time has run out and the step must be skipped.
+_RanOut = Callable[..., bool]
 
 
 class _Indexed(NamedTuple):
@@ -195,16 +204,24 @@ def _extended(
 
 
 def _heard_out(
-    submission: MediaAsset, indexed: dict[str, _Indexed], catalog: list[Source], matches: list[Correspondence]
+    submission: MediaAsset,
+    indexed: dict[str, _Indexed],
+    catalog: list[Source],
+    matches: list[Correspondence],
+    ran_out: _RanOut,
 ) -> tuple[list[Correspondence], list[Evidence]]:
-    """Take sound matches as far as the source's sound measurably goes on, and no further."""
-    if not any(match.modality is Modality.AUDIO for match in matches):
+    """Take sound matches as far as the source's sound measurably goes on, and no further.
+
+    Once time has run out they keep the ends that their landmarks show.
+    """
+    audible = [match.source_id for match in matches if match.modality is Modality.AUDIO]
+    if not audible or ran_out(*audible):
         return matches, []
     heard = Spectrum.of(read_sound(Path(submission.path), submission.duration))
     sources = {source.id: source for source in catalog}
     out, evidence = [], []
     for match in matches:
-        if match.modality is Modality.AUDIO:
+        if match.modality is Modality.AUDIO and not ran_out(match.source_id):
             try:
                 reference = _reference_sound(indexed[match.source_id])
             except (OSError, ValueError, RuntimeError) as error:
@@ -288,16 +305,28 @@ def _reframed(
     indexed: dict[str, _Indexed],
     catalog: list[Source],
     matches: list[Correspondence],
+    earlier: list[Correspondence],
+    ran_out: _RanOut,
 ) -> tuple[list[Correspondence], list[Evidence], dict[str, list[_Framed]]]:
     """Compare pictures locally wherever a match names a source and a time. Returns the matches that hold.
 
     A picture match is split wherever it contains unverified samples, and what is left is measured to tell
     whether it is cropped. Sound without a matching picture is only a lead: the picture is attributed if
-    its own pixels agree, never because of the sound, and only for as long as they do.
+    its own pixels agree, never because of the sound, and only for as long as they do. `earlier` matches,
+    with sources added before, count as matching pictures but are not measured again.
+
+    Once time has run out, picture matches not yet compared locally are left out, and cropping is not measured.
     """
     if not matches:
         return [], [], {}
+    seen = [m for m in matches if m.modality is Modality.VISUAL]
+    heard = [m for m in matches if m.modality is Modality.AUDIO]
+    named = [match.source_id for match in matches]
+    if ran_out(*named):
+        return heard, [], {}
     stills = _submission_stills(submission)
+    if ran_out(*named):
+        return heard, [], {}
     cuts = [shot.interval.start for shot in _media.shots(submission)][1:]
     sources = {source.id: source for source in catalog}
 
@@ -307,10 +336,10 @@ def _reframed(
         except (OSError, ValueError, RuntimeError) as error:
             raise ValueError(f"source {source_id!r}: {error}") from error
 
-    seen = [m for m in matches if m.modality is Modality.VISUAL]
-    heard = [m for m in matches if m.modality is Modality.AUDIO]
     leads, evidence = [], []
     for match in seen:
+        if ran_out(match.source_id):
+            continue
         recognised = _recognised(match, query, prints[match.source_id])
         kept, unverified = parts(
             match, stills, pictures(match.source_id), cuts, submission.duration, recognised
@@ -324,13 +353,16 @@ def _reframed(
             evidence.append(proof)
     standing = [*heard, *leads]
 
+    pictured = [*seen, *(m for m in earlier if m.modality is Modality.VISUAL)]
     for match in heard:
-        covered = sum(_overlap(match.query, other.query) for other in seen)
+        covered = sum(_overlap(match.query, other.query) for other in pictured)
         if covered < 0.8 * (match.query.end - match.query.start):
             leads.append(match)
 
     added, framed = [], {}
     for lead in leads:
+        if ran_out(lead.source_id):
+            continue
         reference = pictures(lead.source_id)
         aligned = list(lead.evidence_ids)
         for framing in measure(
@@ -409,23 +441,36 @@ def _without_sound_tails(blocks: list[Block]) -> list[Block]:
 
 
 def _search(
-    query: list[Fingerprint], sources: dict[str, Path], index: ports.Index, aligner: ports.Aligner
+    query: list[Fingerprint],
+    sources: dict[str, Path],
+    index: ports.Index,
+    aligner: ports.Aligner,
+    refused: dict[str, str] | None,
+    ran_out: _RanOut,
 ) -> tuple[
     dict[str, _Indexed], dict[str, list[Fingerprint]], list[Source], list[Correspondence], list[Evidence]
 ]:
-    """Index every source, then align the submission with each candidate. Keeps the prints of those that match."""
+    """Index every source, then align the submission with each candidate. Keeps the prints of those that match.
+
+    A source that cannot be read goes into `refused` with the reason. Without `refused` it ends the search.
+    """
     indexed = {}
     matched = {}
     catalog = []
     matches = []
     evidence = []
     for source_id, path in sources.items():
+        if ran_out(source_id):
+            continue
         path = Path(path).resolve()
         try:
             version = _version(path)
             asset, prints = _reference(path, version)
         except (OSError, ValueError, RuntimeError) as error:
-            raise ValueError(f"source {source_id!r}: {error}") from error
+            if refused is None:
+                raise ValueError(f"source {source_id!r}: {error}") from error
+            refused[source_id] = failure_reason(error)
+            continue
         index.add(source_id, prints)
         indexed[source_id] = _Indexed(path, version, asset.duration)
         catalog.append(
@@ -437,7 +482,11 @@ def _search(
             )
         )
 
+    if ran_out(*indexed):
+        return indexed, matched, catalog, matches, evidence
     for source_id in index.candidates(query, limit=len(sources)):
+        if ran_out(source_id):
+            continue
         prints = index.get(source_id)
         aligned, proofs = aligner.align(query, source_id, prints)
         if aligned:
@@ -472,34 +521,104 @@ def _provided_roles(**given: object) -> Roles | None:
     return Roles(**given)
 
 
-def _interpreted(
-    submission: MediaAsset,
-    version: tuple[int, ...],
-    indexed: dict[str, _Indexed],
-    timeline: Timeline,
-    evidence: list[Evidence],
-    roles: Roles | None,
-) -> Interpretation:
-    if roles is None:
-        try:
-            roles = _gemini_roles()
-        except Exception as error:  # noqa: BLE001 - SDK imports and constructors can both fail
-            reason = f"Gemini initialization failed: {failure_reason(error)}"
-            return not_interpreted(timeline, reason, failed=True)
-    if roles is None:
-        unset = ", ".join(f"{name} is not set" for name in _unset())
-        return not_interpreted(timeline, f"no model was asked ({unset})")
+def _default_roles() -> tuple[Roles | None, str, bool]:
+    """Gemini if it is configured. Otherwise why there is no model, and whether that is a failure."""
+    try:
+        roles = _gemini_roles()
+    except Exception as error:  # noqa: BLE001 - SDK imports and constructors can both fail
+        return None, f"Gemini initialization failed: {failure_reason(error)}", True
+    unset = ", ".join(f"{name} is not set" for name in _unset())
+    return roles, f"no model was asked ({unset})", False
 
-    def passage(source_id: str, wanted: Interval, folder: Path) -> tuple[MediaAsset, Interval]:
-        source = indexed[source_id]
+
+class _Bench:
+    """Holds the submission and measures files against it. Sources can be added at any time.
+
+    `out_of_time` gives the reason once no step may start. Sources that this cuts short are in `unfinished`.
+    """
+
+    def __init__(self, submission: MediaAsset, out_of_time: Callable[[], str | None] = lambda: None):
+        self.submission = submission
+        self.unfinished: set[str] = set()
+        self._out_of_time = out_of_time
+        self._aligner: ports.Aligner = Aligner()
+        self._query: list[Fingerprint] = []
+        self._indexed: dict[str, _Indexed] = {}
+        self._matches: list[Correspondence] = []
+        self._framed: dict[str, list[_Framed]] = {}
+        self._assets = {submission.id}
+
+    def _ran_out(self, *source_ids: str) -> bool:
+        if self._out_of_time() is None:
+            return False
+        self.unfinished.update(source_ids)
+        return True
+
+    def add(
+        self, sources: dict[str, Path], refused: dict[str, str] | None = None
+    ) -> tuple[list[Source], list[Correspondence], list[Evidence]]:
+        """The sources as `local` ones, and what was measured about them. Changes nothing if it raises.
+
+        An unreadable source goes into `refused` with the reason, if that is given. If time runs out, what was
+        measured by then is returned.
+        """
+        if not sources or self._ran_out(*sources):
+            return [], [], []
+        submission = self.submission
+        if not self._query:
+            plain = _printer.fingerprint(submission)
+            if self._ran_out(*sources):
+                return [], [], []
+            # Mirroring changes only the picture. Keep one set of sound landmarks.
+            mirrored = _printer.fingerprint(submission, mirrored=True)
+            self._query = plain + [fp for fp in mirrored if fp.modality is Modality.VISUAL]
+        query = self._query
+        with TemporaryDirectory(prefix="origin-index-") as folder:
+            index: ports.Index = Index(folder)
+            indexed, prints, catalog, matches, evidence = _search(
+                query, sources, index, self._aligner, refused, self._ran_out
+            )
+        matches, measured = _heard_out(submission, indexed, catalog, matches, self._ran_out)
+        evidence.extend(measured)
+        matches, measured, framed = _reframed(
+            submission, query, prints, indexed, catalog, matches, self._matches, self._ran_out
+        )
+        evidence.extend(measured)
+        self._indexed |= indexed
+        self._matches += matches
+        self._framed |= framed
+        self._assets.update(source.asset_id for source in catalog)
+        return catalog, matches, evidence
+
+    def holds(self, path: Path) -> str | None:
+        """The asset ID of this file if it is the submission or a source that was added."""
+        path = path.resolve()
+        asset, _ = _reference(path, _version(path))
+        return asset.id if asset.id in self._assets else None
+
+    def timeline(self) -> tuple[Timeline, list[Evidence]]:
+        timeline, derived = self._aligner.reconstruct(self.submission, self._matches)
+        timeline.blocks = _without_sound_tails(timeline.blocks)
+        timeline.edits.extend(_crops(timeline, self._matches, self._framed))
+        timeline.edits.sort(key=lambda edit: edit.query.start)
+        return timeline, derived
+
+    def passage(self, source_id: str, wanted: Interval, folder: Path) -> tuple[MediaAsset, Interval]:
+        if reason := self._out_of_time():
+            raise BudgetSpent(reason)
+        source = self._indexed[source_id]
         held = Interval(start=wanted.start, end=min(wanted.end, source.duration))
         clip = folder / "passage.mp4"
         cut(source.path, held.start, held.end, clip)
         _require_same_file(source)
         return _media.ingest(clip), held
 
-    result = interpret(submission, timeline, evidence, roles, passage)
-    if _version(Path(submission.path)) != version:
+
+def _interpreted(
+    bench: _Bench, version: tuple[int, ...], timeline: Timeline, evidence: list[Evidence], roles: Roles
+) -> Interpretation:
+    result = interpret(bench.submission, timeline, evidence, roles, bench.passage)
+    if _version(Path(bench.submission.path)) != version:
         return not_interpreted(timeline, "the submission changed while it was being watched", failed=True)
     return result
 
@@ -524,34 +643,20 @@ def decompile(
     montage = Path(montage).resolve()
     version = _version(montage)
     submission = _media.ingest(montage)
-    aligner: ports.Aligner = Aligner()
-    indexed = {}
-    catalog = []
-    matches = []
-    evidence = []
-    framed = {}
-    if sources:
-        query = _printer.fingerprint(submission)
-        # Mirroring changes only the picture. Keep one set of sound landmarks.
-        query.extend(
-            fp for fp in _printer.fingerprint(submission, mirrored=True) if fp.modality is Modality.VISUAL
-        )
-        with TemporaryDirectory(prefix="origin-index-") as folder:
-            index: ports.Index = Index(folder)
-            indexed, prints, catalog, matches, evidence = _search(query, sources, index, aligner)
-        matches, measured = _heard_out(submission, indexed, catalog, matches)
-        evidence.extend(measured)
-        matches, measured, framed = _reframed(submission, query, prints, indexed, catalog, matches)
-        evidence.extend(measured)
+    bench = _Bench(submission)
+    catalog, matches, evidence = bench.add(sources)
     if _version(montage) != version:
         raise ValueError(f"submission changed while it was being examined: {montage}")
 
-    timeline, derived = aligner.reconstruct(submission, matches)
-    timeline.blocks = _without_sound_tails(timeline.blocks)
-    timeline.edits.extend(_crops(timeline, matches, framed))
-    timeline.edits.sort(key=lambda edit: edit.query.start)
+    timeline, derived = bench.timeline()
     evidence.extend(derived)
-    reading = _interpreted(submission, version, indexed, timeline, evidence, roles)
+    reason, failed = "", False
+    if roles is None:
+        roles, reason, failed = _default_roles()
+    if roles is None:
+        reading = not_interpreted(timeline, reason, failed)
+    else:
+        reading = _interpreted(bench, version, timeline, evidence, roles)
     return Report(
         investigation=Investigation(
             id=str(uuid4()),
@@ -568,3 +673,87 @@ def decompile(
         unresolved=reading.unresolved,
         stop_reason="Local search complete",
     )
+
+
+def investigate(
+    montage: Path,
+    sources: dict[str, Path] | None = None,
+    *,
+    connectors: Sequence[ports.Connector] = (),
+    perceiver: ports.Perceiver | None = None,
+    interpreter: ports.Interpreter | None = None,
+    skeptic: ports.Skeptic | None = None,
+    ledger: ports.Ledger | None = None,
+    budget: Budget | None = None,
+    investigation_id: str | None = None,
+) -> Report:
+    """Search the supplied files, then look for whatever they leave unattributed through the connectors.
+
+    Everything is appended to `ledger` as it happens, and the report is folded from the same events. They
+    differ only where a connector's policy forbids keeping its metadata: the ledger then goes without.
+
+    An invalid submission raises. Any other component that fails makes the report partial. If no model is
+    passed in, Gemini is used if it is configured; a role that is missing leaves its part undone, and the
+    report says so. Without a perceiver there are no leads, so nothing beyond the local files is searched.
+    """
+    meter = Meter(budget or Budget())
+    reason, failed = "not every model it takes was available", False
+    if perceiver is None and interpreter is None and skeptic is None:
+        roles, reason, failed = _default_roles()
+        if roles:
+            perceiver, interpreter, skeptic = roles
+    perceiver = MeteredPerceiver(perceiver, meter) if perceiver else None
+    interpreter = MeteredInterpreter(interpreter, meter) if interpreter else None
+    skeptic = MeteredSkeptic(skeptic, meter) if skeptic else None
+
+    started = datetime.now(UTC)
+    montage = Path(montage).resolve()
+    version = _version(montage)
+    submission = _media.ingest(montage)
+    bench = _Bench(submission, meter.out_of_time)
+    record = Record(
+        Investigation(
+            id=investigation_id or str(uuid4()), submission=submission, created_at=started, state="running"
+        ),
+        ledger,
+    )
+    search = Search(bench, record, meter, connectors, perceiver)
+    try:
+        if failed:
+            record.failure("gemini", reason)
+        stop = search.run(sources or {})
+        if _version(montage) != version:
+            raise ValueError(f"submission changed while it was being examined: {montage}")
+
+        if perceiver and interpreter and skeptic:
+            roles = Roles(perceiver, interpreter, skeptic)
+            reading = _interpreted(bench, version, search.timeline, list(record.evidence.values()), roles)
+        else:
+            reading = not_interpreted(search.timeline, reason)
+        for message in dict.fromkeys(reading.failures):
+            record.failure("interpretation", message)
+        record.add("evidence", *reading.evidence)
+        record.add("finding", *reading.findings)
+        unchallenged = attributions(search, record, skeptic, submission)
+
+        record.stage(
+            stage="spent",
+            model_tokens=meter.tokens,
+            model_tokens_estimated=meter.estimated,
+            downloaded_bytes=meter.downloaded,
+            failed_downloads=meter.failed_downloads,
+            searches=dict(meter.searches),
+        )
+        record.stage(
+            state="partial" if record.failed else "complete",
+            searched_scope=search.scope(),
+            unresolved=search.unresolved() + reading.unresolved + unchallenged,
+            stop_reason="; ".join([stop, *(refusal for refusal in meter.refused if refusal not in stop)]),
+        )
+        return record.report()
+    except Exception as error:
+        record.failure("investigation", failure_reason(error))
+        record.stage(state="failed")
+        raise
+    finally:
+        search.close()

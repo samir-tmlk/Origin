@@ -23,7 +23,7 @@ from origin.contracts import (
     Tier,
     Timeline,
 )
-from origin.orchestrator import decompile
+from origin.orchestrator import Budget, decompile, investigate
 from origin.orchestrator.decode import cut
 from origin.orchestrator.interpret import Roles, interpret
 
@@ -195,6 +195,24 @@ def test_skeptic_cannot_change_the_baseline_in_place(field, value):
     assert "was not interpreted: the challenge" in result.unresolved[0]
 
 
+@pytest.mark.parametrize("status", [Status.PARTIAL, Status.INSUFFICIENT])
+@pytest.mark.parametrize("added", [". Jane Doe published it", " [upheld] Jane Doe published it [really]"])
+def test_what_the_skeptic_adds_is_told_apart_from_the_claim(status, added):
+    def boast(finding):
+        changes = {"id": "other", "statement": finding.statement + added, "status": status, "supersedes": "x"}
+        return finding.model_copy(update=changes)
+
+    result = Models(verdict=boast).run(timeline(edit(EditKind.REMOVED, (1.9, 2.1), (4, 7))))
+    (finding,) = result.findings
+    claim, note = finding.statement.split(" [", 1)
+    assert claim == finding.id == "reading-1" and finding.supersedes is None
+    assert finding.status is status and finding.interpretation
+    lowered = "status lowered to insufficient evidence; " if status is Status.INSUFFICIENT else ""
+    assert note.startswith(f"Skeptic: {lowered}in its own words, which were not checked against the evidence: ")
+    # The note runs to the end: its words cannot close it and go on as if they were the claim.
+    assert "Jane Doe" in note and note.index("]") == len(note) - 1
+
+
 def test_skeptic_cannot_change_citations_or_observed_words_in_place():
     class Mutating(Models):
         def challenge(self, finding, evidence):
@@ -363,6 +381,28 @@ def joined(path, first, second, out):
     )
     ffmpeg("-i", path, "-filter_complex", graph, "-map", "[v]", "-map", "[s]", out)
     return out
+
+
+@pytest.mark.parametrize("tokens", [2_000_000, 0])
+def test_an_investigation_uses_gemini_within_its_budget(sources, tmp_path, gemini, tokens):
+    query = joined(sources["one"], (1, 4), (7, 10), tmp_path / "query.mp4")
+    report = investigate(query, sources, budget=Budget(model_tokens=tokens))
+    # A budget that refuses a call is not a failure.
+    assert report.investigation.state == "complete"
+    assert [e.kind for e in report.timeline.edits] == [EditKind.REMOVED]
+    if tokens:
+        explained, matched = report.findings
+        assert "if it is safe" in explained.statement and "the same picture as one" in matched.statement
+        assert {f.status for f in report.findings} == {Status.PARTIAL}
+        assert report.stop_reason == "Every interval attributed"
+        # Why a measured match was lowered is told apart from the match, as the Skeptic's own words.
+        (lowered,) = report.unresolved
+        assert "lowered the match with one" in lowered and "too weak for the wording" in lowered
+        assert "too weak for the wording" not in matched.statement
+    else:
+        assert not gemini and not report.findings
+        assert "Model token budget (0) spent" in report.stop_reason
+        assert any("removed passage" in note and "budget" in note for note in report.unresolved)
 
 
 @pytest.mark.parametrize("unset", ["GEMINI_API_KEY", "ORIGIN_MODEL_PERCEPTION", "ORIGIN_MODEL_REASONING"])
