@@ -101,18 +101,18 @@ def _picture_blocks(timeline: Timeline, matches: list[Correspondence]) -> Timeli
 
 def _search(
     query: list[Fingerprint], sources: dict[str, Path], index: ports.Index, aligner: ports.Aligner
-) -> tuple[list[Source], list[Correspondence], list[Evidence], dict[str, str]]:
+) -> tuple[list[Source], list[Correspondence], list[Evidence], dict[str, Correspondence]]:
     """Rank views separately, then compare both views in one alignment per candidate."""
     catalog = []
     matches = []
     evidence = []
-    crop_proofs = {}
+    cropped = {}
     views = {}
     for source_id, path in sources.items():
         path = Path(path).resolve()
         try:
             asset_id, prints, crop = _reference(path, _version(path))
-        except (OSError, ValueError) as error:
+        except (OSError, ValueError, RuntimeError) as error:
             raise ValueError(f"source {source_id!r}: {error}") from error
         views[source_id] = (asset_id, prints, crop)
         index.add("full:" + source_id, prints)
@@ -131,9 +131,10 @@ def _search(
     for source_id in dict.fromkeys(key.partition(":")[2] for key in ranked):
         asset_id, prints, crop = views[source_id]
         aligned, proofs = aligner.align(query, source_id, prints + crop)
+        crop_proofs = {}
+        cited = {eid for match in aligned for eid in match.evidence_ids}
         for proof in proofs:
-            if crop and proof.data.get("reference_asset_id") == crop[0].asset_id:
-                # Preserve the aligner's evidence and cite the proxy's provenance separately.
+            if crop and proof.id in cited and proof.data.get("reference_asset_id") == crop[0].asset_id:
                 provenance = Evidence(
                     id=f"crop_{proof.id}",
                     tier=Tier.MEASURED,
@@ -149,10 +150,16 @@ def _search(
                 )
                 evidence.append(provenance)
                 crop_proofs[proof.id] = provenance.id
+        # Cite proxy provenance on the match itself so every derived edit inherits it.
+        for match in aligned:
+            extra = [crop_proofs[eid] for eid in match.evidence_ids if eid in crop_proofs]
+            if extra:
+                match.evidence_ids.extend(extra)
+                cropped[match.id] = match
         matches.extend(aligned)
         evidence.extend(proofs)
 
-    return catalog, matches, evidence, crop_proofs
+    return catalog, matches, evidence, cropped
 
 
 def decompile(montage: Path, sources: dict[str, Path]) -> Report:
@@ -163,7 +170,7 @@ def decompile(montage: Path, sources: dict[str, Path]) -> Report:
     catalog = []
     matches = []
     evidence = []
-    crop_proofs = {}
+    cropped = {}
     if sources:
         query = _printer.fingerprint(submission)
         # Mirroring changes only the picture. Keep one set of sound landmarks.
@@ -172,15 +179,10 @@ def decompile(montage: Path, sources: dict[str, Path]) -> Report:
         )
         with TemporaryDirectory(prefix="origin-index-") as folder:
             index: ports.Index = Index(folder)
-            catalog, matches, evidence, crop_proofs = _search(query, sources, index, aligner)
+            catalog, matches, evidence, cropped = _search(query, sources, index, aligner)
 
     timeline, derived = aligner.reconstruct(submission, matches)
     timeline = _picture_blocks(timeline, matches)
-    cropped = {
-        c.id: c.evidence_ids + [crop_proofs[eid] for eid in c.evidence_ids if eid in crop_proofs]
-        for c in matches
-        if any(eid in crop_proofs for eid in c.evidence_ids)
-    }
     for block in timeline.blocks:
         for cid in block.correspondence_ids:
             if cid in cropped:
@@ -190,7 +192,7 @@ def decompile(montage: Path, sources: dict[str, Path]) -> Report:
                         source_id=block.source_id,
                         query=block.query,
                         reference=block.reference,
-                        evidence_ids=cropped[cid],
+                        evidence_ids=cropped[cid].evidence_ids,
                     )
                 )
     return Report(

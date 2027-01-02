@@ -23,12 +23,13 @@ Seeds 20004, 20006, 20010, 20011 and 20014 scored zero segment F1.
 | Mean segment F1 | 0.2911 |
 | Median boundary error | 0.1007 s |
 | Pooled transformation F1 | 0.4947 |
-| Mean full-index latency | 11.34 s |
+| Mean full-index latency | 11.38 s |
 
 Other tests ran concurrently, so latency includes contention. The Report interface leaves
 source recall@5, model tokens and API call counts unmeasured. The pipeline runs offline.
-The scoring run preceded a change to record crop provenance separately from alignment evidence.
-That change left the segment and edit predictions unchanged in code.
+This rerun used revision `f3f7d45` and reproduced the previous accuracy scores and treatment counts.
+It preceded the change to cite crop provenance directly on correspondences and the CLI error-handling
+changes. The synthetic acceptance run below exercised those changes.
 
 ### Edit detection
 
@@ -69,5 +70,12 @@ mean segment F1 was 0.2434 and pooled transformation F1 was 0.4048. The system f
 segments and 0 of 44 letterboxed segments. It made one false attribution in 39 withheld segments
 (2.56%, seed 20018). All 40 calls completed without a partial report.
 
-The gate split was run again during development, so the comparison uses the same material twice.
+The gate split was reused during development, so the runs share the same material.
 The final split was not scored.
+
+## Synthetic acceptance fixtures
+
+The T05 acceptance scorer generated 20 montages from 10 synthetic sources (seeds 10000–10019).
+After the crop citation and CLI error-handling changes, all 40 searches completed with zero
+partial reports and **0 false attributions in 21 withheld segments**. These fixtures passed
+the acceptance thresholds. The gate corpus above shows substantially harder cases.

@@ -22,6 +22,25 @@ def test_local_source_ids(tmp_path):
         local_sources(folder)
 
 
+def test_missing_corpus_target_is_reported(tmp_path):
+    (tmp_path / "source.mp4").symlink_to(tmp_path / "missing.mp4")
+    with pytest.raises(ValueError, match="source.mp4"):
+        local_sources(tmp_path)
+
+
+def test_cli_reports_component_timeout(monkeypatch, tmp_path, capsys):
+    def timeout(montage, sources):
+        raise subprocess.TimeoutExpired("ffmpeg", 60)
+
+    monkeypatch.setenv("ORIGIN_DATA_DIR", str(tmp_path))
+    monkeypatch.setattr("origin.orchestrator.__main__.decompile", timeout)
+    monkeypatch.setattr(sys, "argv", ["origin.orchestrator", "decompile", "query.mp4"])
+    assert main() == 1
+    captured = capsys.readouterr()
+    assert not captured.out
+    assert "ffmpeg" in captured.err
+
+
 @pytest.mark.parametrize("cropped", [False, True])
 def test_cli_searches_local_corpus(tmp_path, monkeypatch, capsys, cropped):
     monkeypatch.setenv("ORIGIN_DATA_DIR", str(tmp_path))
@@ -61,4 +80,8 @@ def test_cli_searches_local_corpus(tmp_path, monkeypatch, capsys, cropped):
         proxy = next(ev for ev in proofs if ev.producer == "orchestrator")
         assert proxy.data["original_asset_id"] == report.sources[0].asset_id
         assert proxy.data["alignment_evidence_id"] in edit.evidence_ids
+        assert any(
+            proxy.id in match.evidence_ids and proxy.data["alignment_evidence_id"] in match.evidence_ids
+            for match in report.correspondences
+        )
         assert any(ev.data.get("reference_asset_id") == proxy.data["proxy_asset_id"] for ev in proofs)

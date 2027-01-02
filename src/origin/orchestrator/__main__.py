@@ -2,6 +2,8 @@
 
 import argparse
 import os
+import sqlite3
+import subprocess
 import sys
 from pathlib import Path
 
@@ -30,8 +32,10 @@ def local_sources(folder: Path) -> dict[str, Path]:
         return {}
     sources = {}
     for path in sorted(folder.iterdir()):
-        if path.suffix.lower() not in VIDEO_SUFFIXES or not path.is_file():
+        if path.suffix.lower() not in VIDEO_SUFFIXES or path.is_dir():
             continue
+        if not path.is_file():
+            raise ValueError(f"unavailable corpus file: {path}")
         if path.stem in sources:
             raise ValueError(f"duplicate source ID {path.stem!r} in {folder}")
         sources[path.stem] = path
@@ -47,7 +51,7 @@ def main() -> int:
     folder = Path(os.environ.get("ORIGIN_DATA_DIR") or "data") / "corpus"
     try:
         report = decompile(args.montage, local_sources(folder))
-    except (OSError, ValueError, RuntimeError) as error:
+    except (OSError, ValueError, RuntimeError, subprocess.SubprocessError, sqlite3.Error) as error:
         print(f"decompile failed: {error}", file=sys.stderr)
         return 1
     print(report.model_dump_json())
