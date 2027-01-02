@@ -35,7 +35,7 @@ from origin.contracts import (
 from .budget import BudgetSpent, Meter
 from .downloads import Downloads
 from .ids import content_id
-from .interpret import MAX_REASON, NEAR, apart, challenged, failure_reason, reading_of, seconds, watch
+from .interpret import NEAR, apart, challenged, failure_reason, reading_of, seconds, watch
 from .record import METADATA, Record
 
 MIN_GAP = 1.0  # seconds; a shorter unattributed interval is reported but not searched for
@@ -102,8 +102,11 @@ class Search:
         self.timeline: Timeline
         self.notes: list[str] = []
         self._bench, self._record, self._meter = bench, record, meter
-        self._connectors = list(connectors)
-        self._policies: list[ConnectorPolicy] = [connector.policy for connector in connectors]
+        self._connectors: list[ports.Connector] = []
+        self._policies: list[ConnectorPolicy] = []  # of the connector at the same position
+        self._unusable: list[str] = []
+        for connector in connectors:
+            self._register(connector)
         self._perceiver = perceiver
         self._matches: dict[str, Correspondence] = {}
         self._hypotheses: list[tuple[Hypothesis, Interval]] = []  # the open ones
@@ -112,11 +115,25 @@ class Search:
         self._rounds = self._empty_rounds = 0
         self._failures: Counter[int] = Counter()  # in a row, by connector
         self._ids: set[str] = set()
-        self._known: set[tuple[str, str]] = set()  # candidates met before, by connector and ID, or by URL
+        self._known: set[tuple[int | None, str]] = set()  # candidates met before; see `_keys`
         self._candidates: Counter[str] = Counter()  # examined, by connector name
         self._compared = 0  # sources other than the local corpus whose media was measured
         self._local = 0
         self._downloads = Downloads()
+
+    def _register(self, connector: ports.Connector) -> None:
+        """Without a policy nothing says what may be done with a connector's results, so it is not used."""
+        try:
+            policy = connector.policy
+            if not isinstance(policy, ConnectorPolicy):
+                raise TypeError("it gave something other than a policy")
+        except Exception as error:  # noqa: BLE001 - one connector failing must not stop the others
+            name = type(connector).__name__
+            self._unusable.append(name)
+            self._record.failure(name, f"reading its policy, so it was not searched: {failure_reason(error)}")
+            return
+        self._connectors.append(connector)
+        self._policies.append(policy)
 
     def run(self, sources: dict[str, Path]) -> str:
         """Returns why it stopped."""
@@ -219,6 +236,8 @@ class Search:
             return f"Every unattributed interval left is shorter than {MIN_GAP:g} s, too short to search for"
         if self._bench.unfinished and (reason := self._meter.wall()):
             return reason
+        if not self._connectors and self._unusable:
+            return f"Local search complete; no connector could be used ({', '.join(self._unusable)} failed)"
         if not self._connectors:
             return "Local search complete; there was no connector to search further"
         if reason := self._meter.wall():
@@ -376,14 +395,14 @@ class Search:
         for hit in hits:
             if self._pointless_now():
                 break
-            if (source := self._admit(hit, name)) is None:
+            if (source := self._admit(hit, task.connector)) is None:
                 continue
             if examined == CANDIDATES_PER_SEARCH:
                 self.notes.append(f"{name} gave more results for a lead than the {examined} examined")
                 break
             examined += 1
             self._candidates[name] += 1
-            self._known |= {(name, hit.id), ("", hit.url or hit.id)}
+            self._known |= self._keys(hit, task.connector)
             self._ids.add(source.id)
             self._record.source(source, policy.may_persist)
             self._record.add("evidence", self._reported(source, policy, lead))
@@ -393,15 +412,23 @@ class Search:
                 confirmed.append(source)
         return confirmed
 
-    def _admit(self, hit: Source, name: str) -> Source | None:
+    def _keys(self, hit: Source, connector: int) -> set[tuple[int | None, str]]:
+        """Two results that share one of these are the same candidate.
+
+        An ID means nothing outside the connector that gave it. A URL means the same everywhere.
+        """
+        return {(connector, hit.id)} | ({(None, hit.url)} if hit.url else set())
+
+    def _admit(self, hit: Source, connector: int) -> Source | None:
         """The candidate under a name of its own, or None if it was met before.
 
         A connector can neither take the ID of another source nor claim that we hold the media.
         """
-        if (name, hit.id) in self._known or ("", hit.url or hit.id) in self._known:
+        if self._keys(hit, connector) & self._known:
             return None
+        name = self._policies[connector].connector
         taken = hit.id in self._ids
-        source_id = content_id("src", name, hit.id, hit.url) if taken else hit.id
+        source_id = content_id("src", name, connector, hit.id, hit.url) if taken else hit.id
         return hit.model_copy(update={"id": source_id, "connector": name, "asset_id": None})
 
     def _reported(self, source: Source, policy: ConnectorPolicy, lead: Lead) -> Evidence:
@@ -505,21 +532,20 @@ def attributions(
         reason = "no model was available"
         if skeptic is not None:
             try:
-                verdict = challenged(proposed, cited, skeptic)
+                verdict, said = challenged(proposed, cited, skeptic)
             except BudgetSpent as error:
                 reason = failure_reason(error)
             except Exception as error:  # noqa: BLE001 - an unchallenged finding is not published
                 reason = failure_reason(error)
                 record.failure("skeptic", f"challenging the match with {source_id}: {reason}")
             else:
-                if verdict.status is not proposed.status:
-                    status = verdict.status.value.replace("_", " ")
-                    said = " ".join(verdict.statement.removeprefix(statement).split())[:MAX_REASON]
+                if verdict is not proposed.status:
+                    status = verdict.value.replace("_", " ")
                     why = f"Its words, which were not checked: {said}" if said else "It gave no reason"
                     notes.append(f"The Skeptic lowered the match with {source_id} to {status}. {why}")
                     changes = {
                         "statement": f"{statement} [Skeptic: status lowered to {status}]",
-                        "status": verdict.status,
+                        "status": verdict,
                         "interpretation": True,  # a lower status is a model's reading of the evidence
                     }
                     proposed = proposed.model_copy(update=changes)

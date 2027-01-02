@@ -246,6 +246,9 @@ def _explained(
 ) -> Finding:
     """An explanation that has been challenged. Raises if either model oversteps its role.
 
+    Nobody challenges what the Skeptic adds, so it is never part of the claim: it stands in brackets, as the
+    Skeptic's own words, and is said not to have been checked.
+
     `part` is given when only that much of the cited edit was compared, and the explanation then says so.
     """
     proposed = roles.interpreter.explain(edit, submitted, source, evidence)
@@ -262,11 +265,22 @@ def _explained(
             "supersedes": None,
         }
     )
-    return challenged(finding, cited, roles.skeptic)
+    status, said = challenged(finding, cited, roles.skeptic)
+    remarks = []
+    if status is not finding.status:
+        remarks.append(f"status lowered to {status.value.replace('_', ' ')}")
+    if said:
+        remarks.append(f"in its own words, which were not checked against the evidence: {said}")
+    note = f" [Skeptic: {'; '.join(remarks)}]" if remarks else ""
+    return finding.model_copy(update={"statement": finding.statement + note, "status": status})
 
 
-def challenged(finding: Finding, cited: list[Evidence], skeptic: ports.Skeptic) -> Finding:
-    """The finding after the Skeptic. Raises if the Skeptic did more than keep or lower its status."""
+def challenged(finding: Finding, cited: list[Evidence], skeptic: ports.Skeptic) -> tuple[Status, str]:
+    """The status after the Skeptic, and the words it added. Raises if it did more than keep or lower the status.
+
+    Nothing else in its answer is used. The words are unchecked. They hold no square bracket, so they cannot
+    end a note that quotes them.
+    """
     verdict = skeptic.challenge(
         finding.model_copy(deep=True), [item.model_copy(deep=True) for item in cited]
     )
@@ -274,10 +288,10 @@ def challenged(finding: Finding, cited: list[Evidence], skeptic: ports.Skeptic) 
         raise ValueError("the challenge tried to raise the status of the finding")
     if not verdict.statement.startswith(finding.statement):
         raise ValueError("the challenge rewrote the finding")
-    interpretation = finding.interpretation or verdict.interpretation
-    return verdict.model_copy(
-        update={"evidence_ids": finding.evidence_ids, "interpretation": interpretation}
-    )
+    said = " ".join(verdict.statement.removeprefix(finding.statement).split())
+    if said.startswith("[") and said.endswith("]"):
+        said = said[1:-1]
+    return verdict.status, said.replace("[", "(").replace("]", ")")[:MAX_REASON]
 
 
 def reading_of(observations: list[Observation]) -> Evidence:

@@ -195,6 +195,24 @@ def test_skeptic_cannot_change_the_baseline_in_place(field, value):
     assert "was not interpreted: the challenge" in result.unresolved[0]
 
 
+@pytest.mark.parametrize("status", [Status.PARTIAL, Status.INSUFFICIENT])
+@pytest.mark.parametrize("added", [". Jane Doe published it", " [upheld] Jane Doe published it [really]"])
+def test_what_the_skeptic_adds_is_told_apart_from_the_claim(status, added):
+    def boast(finding):
+        changes = {"id": "other", "statement": finding.statement + added, "status": status, "supersedes": "x"}
+        return finding.model_copy(update=changes)
+
+    result = Models(verdict=boast).run(timeline(edit(EditKind.REMOVED, (1.9, 2.1), (4, 7))))
+    (finding,) = result.findings
+    claim, note = finding.statement.split(" [", 1)
+    assert claim == finding.id == "reading-1" and finding.supersedes is None
+    assert finding.status is status and finding.interpretation
+    lowered = "status lowered to insufficient evidence; " if status is Status.INSUFFICIENT else ""
+    assert note.startswith(f"Skeptic: {lowered}in its own words, which were not checked against the evidence: ")
+    # The note runs to the end: its words cannot close it and go on as if they were the claim.
+    assert "Jane Doe" in note and note.index("]") == len(note) - 1
+
+
 def test_skeptic_cannot_change_citations_or_observed_words_in_place():
     class Mutating(Models):
         def challenge(self, finding, evidence):

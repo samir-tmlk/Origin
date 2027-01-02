@@ -7,9 +7,11 @@ import tempfile
 import time
 from datetime import UTC, datetime
 from pathlib import Path
+from types import SimpleNamespace
 
 import pytest
 
+import origin.orchestrator
 from origin.contracts import (
     Block,
     ConnectorPolicy,
@@ -18,6 +20,7 @@ from origin.contracts import (
     Investigation,
     Lead,
     MediaAsset,
+    Modality,
     Observation,
     Source,
     Status,
@@ -288,6 +291,39 @@ def test_no_local_source_is_compared_once_time_is_up(sources, montage):
     assert any("1 of 1 local sources were not completely compared" in note for note in report.unresolved)
 
 
+def test_the_mirrored_pass_does_not_start_once_time_is_up(sources, montage, monkeypatch):
+    now, passes = [0.0], []
+
+    class Slow:
+        def fingerprint(self, asset, mirrored=False):
+            passes.append((asset.id, mirrored))
+            now[0] += 10
+            return []
+
+    monkeypatch.setattr("origin.orchestrator._printer", Slow())
+    submission, meter = Media().ingest(montage), Meter(Budget(wall_seconds=5), lambda: now[0])
+    bench = _Bench(submission, meter.out_of_time)
+    assert bench.add({"one": sources["one"]}) == ([], [], [])
+    assert passes == [(submission.id, False)]
+    assert bench.unfinished == {"one"} and list(meter.refused) == ["Wall time budget (5 s) spent"]
+
+
+def test_shots_are_not_looked_for_once_time_is_up(sources, montage, monkeypatch):
+    late, decode = [], origin.orchestrator._submission_stills
+
+    def slow(asset):
+        late.append("late")
+        return decode(asset)
+
+    media = SimpleNamespace(ingest=Media().ingest, shots=lambda _: pytest.fail("the search for shots started"))
+    monkeypatch.setattr("origin.orchestrator._submission_stills", slow)
+    monkeypatch.setattr("origin.orchestrator._media", media)
+    bench = _Bench(Media().ingest(montage), lambda: late[0] if late else None)
+    _, matches, _ = bench.add({"one": sources["one"]})
+    assert late and bench.unfinished == {"one"}
+    assert not any(match.modality is Modality.VISUAL for match in matches)
+
+
 def test_what_was_measured_before_time_ran_out_stands(sources, montage):
     submission, files = Media().ingest(montage), {name: sources[name] for name in ("one", "two")}
     attributed = []
@@ -385,6 +421,55 @@ def test_a_connector_cannot_take_the_name_of_another_source():
     assert len(set(bench.added)) == 2
     claimed = {e.data["source_id"]: e.producer for e in record.evidence.values() if e.tier is Tier.REPORTED}
     assert claimed["same"] == "connector:a" and sorted(claimed.values()) == ["connector:a", "connector:b"]
+
+
+@pytest.mark.parametrize("called", [("a", "b", "c"), ("same", "same", "same")])
+def test_equal_ids_without_urls_are_different_candidates(called):
+    bench = EmptyBench()
+    archives = [Archive(lambda _: [listed("42", url=None)], {"42": Path(__file__)}, name=name) for name in called]
+    search(archives, Viewer(lead("first"), lead("second")), bench)
+    assert [len(archive.searched) for archive in archives] == [2, 2, 2]
+    assert [len(archive.fetched) for archive in archives] == [1, 1, 1]  # the second lead finds nothing new
+    assert len(bench.added) == len(set(bench.added)) == 3
+
+
+def test_one_url_is_one_candidate_whoever_lists_it():
+    bench = EmptyBench()
+    first = Archive(lambda _: [listed("x", url="https://a.test/1")], {"x": Path(__file__)}, name="a")
+    second = Archive(lambda _: [listed("y", url="https://a.test/1")], {"y": Path(__file__)}, name="b")
+    search([first, second], Viewer(lead("anything")), bench)
+    assert bench.added == ["x"]
+
+
+class NoPolicy(Archive):
+    """A connector whose policy cannot be read."""
+
+    @property
+    def policy(self):
+        raise RuntimeError("synthetic policy outage")
+
+    @policy.setter
+    def policy(self, _):
+        pass
+
+
+@pytest.mark.parametrize("raises", [True, False])
+def test_a_connector_without_a_policy_costs_only_itself(raises):
+    broken, working = NoPolicy() if raises else Archive(), Archive()
+    if not raises:
+        broken.policy = None
+    _, record, reason = search([broken, working], Viewer(lead("anything")))
+    assert record.failed and working.searched == ["anything"] and not broken.searched
+    assert reason == "No leads left to search for"
+
+
+def test_a_policy_that_cannot_be_read_yields_a_partial_report(sources, montage):
+    report = investigate(
+        montage, {"one": sources["one"]}, connectors=[NoPolicy()], perceiver=Viewer(lead("anything"))
+    )
+    assert report.investigation.state == "partial" and names(report) == {"one", None}
+    assert any("synthetic policy outage" in note for note in report.unresolved)
+    assert report.stop_reason == "Local search complete; no connector could be used (NoPolicy failed)"
 
 
 def test_only_the_first_results_of_a_search_are_examined():

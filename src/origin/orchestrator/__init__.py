@@ -319,9 +319,14 @@ def _reframed(
     """
     if not matches:
         return [], [], {}
-    if ran_out(*(match.source_id for match in matches)):
-        return [match for match in matches if match.modality is Modality.AUDIO], [], {}
+    seen = [m for m in matches if m.modality is Modality.VISUAL]
+    heard = [m for m in matches if m.modality is Modality.AUDIO]
+    named = [match.source_id for match in matches]
+    if ran_out(*named):
+        return heard, [], {}
     stills = _submission_stills(submission)
+    if ran_out(*named):
+        return heard, [], {}
     cuts = [shot.interval.start for shot in _media.shots(submission)][1:]
     sources = {source.id: source for source in catalog}
 
@@ -331,8 +336,6 @@ def _reframed(
         except (OSError, ValueError, RuntimeError) as error:
             raise ValueError(f"source {source_id!r}: {error}") from error
 
-    seen = [m for m in matches if m.modality is Modality.VISUAL]
-    heard = [m for m in matches if m.modality is Modality.AUDIO]
     leads, evidence = [], []
     for match in seen:
         if ran_out(match.source_id):
@@ -563,11 +566,12 @@ class _Bench:
             return [], [], []
         submission = self.submission
         if not self._query:
-            self._query = _printer.fingerprint(submission)
+            plain = _printer.fingerprint(submission)
+            if self._ran_out(*sources):
+                return [], [], []
             # Mirroring changes only the picture. Keep one set of sound landmarks.
-            self._query.extend(
-                fp for fp in _printer.fingerprint(submission, mirrored=True) if fp.modality is Modality.VISUAL
-            )
+            mirrored = _printer.fingerprint(submission, mirrored=True)
+            self._query = plain + [fp for fp in mirrored if fp.modality is Modality.VISUAL]
         query = self._query
         with TemporaryDirectory(prefix="origin-index-") as folder:
             index: ports.Index = Index(folder)
