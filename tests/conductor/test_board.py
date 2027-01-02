@@ -53,3 +53,21 @@ def test_the_launchd_job_sets_its_own_folder_and_path():
     argv = board.start_command(Path("/tmp/a b"), "/tmp/a b/python", "/opt/x/bin:/usr/bin")
     assert argv[:4] == ["launchctl", "submit", "-l", board.JOB]
     assert "cd '/tmp/a b' && PATH=/opt/x/bin:/usr/bin exec '/tmp/a b/python'" in argv[-1]
+
+
+def test_needs_you_clears_resumed_tasks_and_keeps_parked_and_unresolved_inbox(tmp_path):
+    root = project(tmp_path)
+    (root / "ops/run/state.json").write_text(json.dumps({
+        "T04": {"phase": "merged"},
+        "T07": {"phase": "build"},
+        "T08": {"phase": "parked"},
+    }))
+    (root / "ops/run/log.jsonl").write_text(
+        json.dumps({"at": "2027-01-02T00:18:00", "task": "T07", "event": "needs_human"}) + "\n"
+    )
+    (root / "ops/run/INBOX.md").write_text(
+        "\n## T07 (02 Jan 00:18)\nold\n\n## T04 (02 Jan 01:12)\nfetch failed\n\n## SECRET_HOST\nignore\n"
+    )
+    assert board.snapshot(root)["needs_you"] == ["T04", "T08"]
+    (root / "ops/run/INBOX.md").write_text("")
+    assert board.snapshot(root)["needs_you"] == ["T08"]
