@@ -88,7 +88,9 @@ def interpret(
     try:
         submitted = roles.perceiver.observe(submission, submission.id)
     except Exception as error:  # noqa: BLE001 - whatever a component raises, the measured report stands
-        return not_interpreted(timeline, f"watching the submission failed: {_reason(error)}", failed=True)
+        return not_interpreted(
+            timeline, f"watching the submission failed: {failure_reason(error)}", failed=True
+        )
 
     out = Interpretation()
     for edit in timeline.edits:
@@ -110,10 +112,18 @@ def interpret(
                 measured = [e for e in evidence if e.id in edit.evidence_ids]
                 out.publish(_explained(view, submitted, source, measured, readings, roles, part), readings)
             except Exception as error:  # noqa: BLE001 - as above
-                out.unresolved.append(_skipped(edit, _reason(error), part))
+                out.unresolved.append(_skipped(edit, failure_reason(error), part))
                 out.failed = True
 
-    if differing := _differing_subtitles(submitted):
+    differing, unpaired = _compare_subtitles(submitted)
+    for group in unpaired:
+        reading = _reading(group)
+        out.keep([reading])
+        out.unresolved.append(
+            f"Subtitles at {_seconds(_span(group))} could not be checked against speech "
+            f"because no nearby speech was transcribed (observed text in {reading.id})."
+        )
+    if differing:
         reading = _reading(differing)
         check = EditOperation(
             kind=EditKind.SUBTITLE_MISMATCH, query=_span(differing), evidence_ids=[reading.id]
@@ -125,13 +135,13 @@ def interpret(
             out.keep([reading])
             out.unresolved.append(
                 f"Whether the subtitles at {_seconds(check.query)} match the speech was not interpreted "
-                f"(what the model transcribed there is in {reading.id}): {_reason(error)}"
+                f"(what the model transcribed there is in {reading.id}): {failure_reason(error)}"
             )
             out.failed = True
     return out
 
 
-def _reason(error: Exception) -> str:
+def failure_reason(error: Exception) -> str:
     return " ".join(str(error).split())[:MAX_REASON] or type(error).__name__
 
 
@@ -234,7 +244,9 @@ def _explained(
             "supersedes": None,
         }
     )
-    verdict = roles.skeptic.challenge(finding, cited)
+    verdict = roles.skeptic.challenge(
+        finding.model_copy(deep=True), [item.model_copy(deep=True) for item in cited]
+    )
     if verdict.status is not finding.status and verdict.status not in _LOWER[finding.status]:
         raise ValueError("the challenge tried to raise the status of the explanation")
     if not verdict.statement.startswith(finding.statement):
@@ -289,8 +301,8 @@ def _words(observations: list[Observation], kind: str) -> list[str]:
     return [word for word in words if word]
 
 
-def _differing_subtitles(submitted: list[Observation]) -> list[Observation]:
-    """Speech and the subtitles shown with it, wherever the two are not worded the same.
+def _compare_subtitles(submitted: list[Observation]) -> tuple[list[Observation], list[list[Observation]]]:
+    """Return differing pairs for review and separate subtitle groups that lack speech.
 
     Equal wording needs no model. Whether a difference matters, or is a fair translation, does.
     """
@@ -312,10 +324,12 @@ def _differing_subtitles(submitted: list[Observation]) -> list[Observation]:
             paired[-1].extend(group)
         else:
             paired.append(group)
-    return [
-        o
-        for group in paired
-        if {o.kind for o in group} == {"speech", "subtitle"}
-        and _words(group, "speech") != _words(group, "subtitle")
-        for o in group
-    ]
+    differing = []
+    unpaired = []
+    for group in paired:
+        kinds = {o.kind for o in group}
+        if kinds == {"subtitle"}:
+            unpaired.append(group)
+        elif kinds == {"speech", "subtitle"} and _words(group, "speech") != _words(group, "subtitle"):
+            differing.extend(group)
+    return differing, unpaired

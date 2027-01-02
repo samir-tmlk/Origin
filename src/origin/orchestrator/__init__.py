@@ -38,7 +38,7 @@ from origin.media import Media
 from .decode import FPS, Stills, cut, read_sound, read_stills
 from .framing import Framing, Part, clock, measure, parts
 from .ids import content_id
-from .interpret import Interpretation, Roles, interpret, not_interpreted
+from .interpret import Interpretation, Roles, failure_reason, interpret, not_interpreted
 from .sound import Reach, Spectrum, reach
 
 SAME_PICTURE_BITS = 48  # of 256; frame hashes this close show the same picture, unrelated ones differ in about 128
@@ -462,11 +462,11 @@ def _gemini_roles() -> Roles | None:
     return Roles(perceiver=GeminiPerceiver(), interpreter=GeminiInterpreter(), skeptic=GeminiSkeptic())
 
 
-def _roles(**given: object) -> Roles | None:
-    """The given models, or Gemini if none was given. An explanation needs every one of them."""
+def _provided_roles(**given: object) -> Roles | None:
+    """Validate injected roles before starting measurement."""
     missing = [name for name, role in given.items() if role is None]
     if len(missing) == len(given):
-        return _gemini_roles()
+        return None
     if missing:
         raise ValueError(f"interpretation also needs: {', '.join(missing)}")
     return Roles(**given)
@@ -480,6 +480,12 @@ def _interpreted(
     evidence: list[Evidence],
     roles: Roles | None,
 ) -> Interpretation:
+    if roles is None:
+        try:
+            roles = _gemini_roles()
+        except Exception as error:  # noqa: BLE001 - SDK imports and constructors can both fail
+            reason = f"Gemini initialization failed: {failure_reason(error)}"
+            return not_interpreted(timeline, reason, failed=True)
     if roles is None:
         unset = ", ".join(f"{name} is not set" for name in _unset())
         return not_interpreted(timeline, f"no model was asked ({unset})")
@@ -513,7 +519,7 @@ def decompile(
     Without models, or when one fails, the measured report is returned and says what was not interpreted.
     Only a failure makes it partial.
     """
-    roles = _roles(perceiver=perceiver, interpreter=interpreter, skeptic=skeptic)
+    roles = _provided_roles(perceiver=perceiver, interpreter=interpreter, skeptic=skeptic)
     started = datetime.now(UTC)
     montage = Path(montage).resolve()
     version = _version(montage)

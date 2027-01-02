@@ -9,7 +9,7 @@ import pytest
 from google import genai
 from google.genai import types
 
-import origin.perception  # noqa: F401 - loaded before its client class is replaced
+import origin.perception
 from origin.contracts import (
     Block,
     EditKind,
@@ -25,7 +25,7 @@ from origin.contracts import (
 )
 from origin.orchestrator import decompile
 from origin.orchestrator.decode import cut
-from origin.orchestrator.interpret import Roles, _differing_subtitles, interpret
+from origin.orchestrator.interpret import Roles, interpret
 
 from .conftest import ffmpeg, through_ledger
 
@@ -184,6 +184,29 @@ def test_a_challenge_that_oversteps_publishes_nothing(verdict):
     assert "was not interpreted: the challenge" in result.unresolved[0]
 
 
+@pytest.mark.parametrize("field,value", [("status", Status.SUPPORTED), ("statement", "another claim")])
+def test_skeptic_cannot_change_the_baseline_in_place(field, value):
+    def mutate(finding):
+        setattr(finding, field, value)
+        return finding
+
+    result = Models(verdict=mutate).run(timeline(edit(EditKind.REMOVED, (1.9, 2.1), (4, 7))))
+    assert result.failed and not result.findings
+    assert "was not interpreted: the challenge" in result.unresolved[0]
+
+
+def test_skeptic_cannot_change_citations_or_observed_words_in_place():
+    class Mutating(Models):
+        def challenge(self, finding, evidence):
+            finding.evidence_ids.clear()
+            evidence[-1].data["observations"][0]["text"] = "rewritten"
+            return finding
+
+    result = Mutating().run(timeline(edit(EditKind.REMOVED, (1.9, 2.1), (4, 7))))
+    assert result.findings[0].evidence_ids == ["ev", *(e.id for e in result.evidence)]
+    assert result.evidence[-1].data["observations"][0]["text"] == "source words"
+
+
 def test_a_passage_with_nothing_in_it_is_not_explained():
     models = Models(passage=[])
     result = models.run(timeline(edit(EditKind.REMOVED, (1.9, 2.1), (4, 7))))
@@ -241,7 +264,6 @@ def test_a_failed_subtitle_check_claims_no_mismatch(monkeypatch, failing):
 )  # fmt: skip
 def test_subtitles_are_checked_where_the_wording_differs(observations, differing):
     submitted = [seen(*o) for o in observations]
-    assert len(_differing_subtitles(submitted)) == differing
     models = Models(submitted=submitted)
     result = models.run(timeline())
     assert len(result.findings) == (1 if differing else 0)
@@ -250,6 +272,23 @@ def test_subtitles_are_checked_where_the_wording_differs(observations, differing
         assert check.kind is EditKind.SUBTITLE_MISMATCH
         assert len(compared) == differing
         assert [e.tier for e in result.evidence] == [Tier.OBSERVED]
+
+
+def test_unpaired_subtitles_are_retained_without_claiming_a_mismatch():
+    models = Models(
+        submitted=[
+            seen(0, 2, "speech", "hello"),
+            seen(0, 2, "subtitle", "hello"),
+            seen(6, 8, "subtitle", "synthetic quote"),
+        ]
+    )
+    result = models.run(timeline())
+    assert not result.failed and not result.findings and not models.explained
+    (note,) = result.unresolved
+    (reading,) = result.evidence
+    assert "6.00-8.00s" in note and "no nearby speech" in note and reading.id in note
+    assert reading.tier is Tier.OBSERVED
+    assert [o["text"] for o in reading.data["observations"]] == ["synthetic quote"]
 
 
 def test_cut_holds_the_passage(sources, tmp_path):
@@ -320,11 +359,15 @@ def test_roles_are_given_together(sources):
         decompile(sources["one"], {}, perceiver=Models())
 
 
-def test_a_failing_model_leaves_the_measured_report(sources, tmp_path, gemini, monkeypatch):
+@pytest.mark.parametrize("stage", ["initialization", "call"])
+def test_a_failing_model_leaves_the_measured_report(sources, tmp_path, gemini, monkeypatch, stage):
     def unavailable(**_):
         raise ConnectionError("synthetic outage")
 
-    monkeypatch.setattr(genai.Client().models, "generate_content", unavailable)
+    if stage == "initialization":
+        monkeypatch.setattr(origin.perception, "GeminiPerceiver", unavailable)
+    else:
+        monkeypatch.setattr(genai.Client().models, "generate_content", unavailable)
     query = joined(sources["one"], (1, 4), (7, 10), tmp_path / "query.mp4")
     report = decompile(query, sources)
     assert report.investigation.state == "partial" and not report.findings
