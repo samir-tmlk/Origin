@@ -5,11 +5,12 @@ import json
 import os
 import re
 import time
-from collections.abc import Mapping
+from collections.abc import Callable, Mapping
+from datetime import UTC, datetime
 from pathlib import Path
 
 from fastapi import BackgroundTasks, FastAPI, HTTPException, Request
-from fastapi.responses import Response, StreamingResponse
+from fastapi.responses import JSONResponse, Response, StreamingResponse
 from pydantic import BaseModel, Field, field_validator
 from starlette.concurrency import run_in_threadpool
 from starlette.datastructures import MutableHeaders, UploadFile
@@ -17,12 +18,24 @@ from starlette.datastructures import MutableHeaders, UploadFile
 from origin.contracts import ConnectorPolicy, Investigation, LedgerEvent, Report, ports
 from origin.ledger import FIXTURE_DIGEST, Ledger, fold_report
 
-from . import _fixture, _media, _otio, _run
+from . import _fixture, _media, _otio, _public, _run
 from ._guards import LimitBody, check_public_url
 
 DEFAULT_MAX_UPLOAD = 200 * 1024 * 1024
 MAX_CLAIM = 500  # characters
 HEARTBEAT = 10.0  # seconds; proxies drop a stream that stays silent for too long
+
+# What a public app allows unless it is told otherwise.
+PUBLIC_UPLOAD = 30 * 1024 * 1024  # Cloud Run refuses requests over 32 MiB before they get here
+PUBLIC_DURATION = 180.0  # seconds
+PUBLIC_VISITOR_CALLS = 60  # a day
+PUBLIC_GLOBAL_CALLS = 400  # a day
+PUBLIC_TTL = 24 * 3600.0  # seconds
+PUBLIC_STORED = 1024**3  # bytes of uploads kept: on Cloud Run, files take up memory
+PUBLIC_DECODING = 120.0  # seconds
+PUBLIC_INTAKE = 3
+PUBLIC_WAITING = 8
+
 _TERMINAL = ("complete", "partial", "failed")
 _EVENT_ID = re.compile(r"[0-9]{1,18}")
 
@@ -107,6 +120,31 @@ def _answer(report: Report, fixture: bool) -> Answer:
     return Answer(answer="\n".join(lines), evidence_ids=list(dict.fromkeys(cited)))
 
 
+def _is_set(variable: str) -> bool:
+    return bool(os.environ.get(variable, "").strip())
+
+
+def _daily(variable: str, default: int) -> int:
+    """A daily limit that the operator of a public app can change without a new build."""
+    if not _is_set(variable):
+        return default
+    value = os.environ[variable].strip()
+    if not re.fullmatch(r"[0-9]{1,9}", value):
+        raise ValueError(f"{variable} must be a whole number")
+    return int(value)
+
+
+def _gemini_roles() -> dict[str, object]:
+    """The models that the default pipeline would use by itself, so that their calls can be counted."""
+    from origin.orchestrator import GEMINI_SETTINGS
+
+    if not all(map(_is_set, GEMINI_SETTINGS)):
+        return {}  # then the pipeline asks no model either
+    from origin.perception import GeminiInterpreter, GeminiPerceiver, GeminiSkeptic
+
+    return {"perceiver": GeminiPerceiver(), "interpreter": GeminiInterpreter(), "skeptic": GeminiSkeptic()}
+
+
 def create_app(
     *,
     data_dir: Path | str | None = None,
@@ -122,6 +160,16 @@ def create_app(
     perceiver: ports.Perceiver | None = None,
     interpreter: ports.Interpreter | None = None,
     skeptic: ports.Skeptic | None = None,
+    public_mode: bool | None = None,
+    require_gemini_key: bool | None = None,
+    max_duration_seconds: float | None = None,
+    visitor_daily_model_limit: int | None = None,
+    global_daily_model_limit: int | None = None,
+    investigation_ttl_seconds: float | None = None,
+    private_investigations: bool | None = None,
+    open_licence_only: bool | None = None,
+    quota_dir: Path | str | None = None,
+    clock: Callable[[], datetime] | None = None,
 ) -> FastAPI:
     """`fixture_mode` replays a recorded report for every submission. Without it, submissions are
     investigated if there is a `corpus_dir` or a `pipeline`, and refused if there is neither.
@@ -134,19 +182,81 @@ def create_app(
     nothing in it is served. Media is served only for connectors listed in `policies` (the user's
     upload counts as connector "submission"). By default that is none, except that real investigations
     serve the submission and the local corpus.
+
+    `public_mode` is for an app that strangers can reach. By default it is on if $ORIGIN_PUBLIC_MODE is
+    set to anything but 0. It switches on the following, each of which can also be given separately:
+
+    - `require_gemini_key`: without GEMINI_API_KEY there is no app.
+    - `max_upload_bytes` and `max_duration_seconds` for a submission, whether uploaded or fetched.
+    - `visitor_daily_model_limit` and `global_daily_model_limit`: model calls per UTC day, by default from
+      $ORIGIN_VISITOR_DAILY_MODEL_CALLS and $ORIGIN_GLOBAL_DAILY_MODEL_CALLS. They are counted in
+      `quota_dir`, by default $ORIGIN_QUOTA_DIR or else `data_dir`. A `pipeline` of your own is counted
+      only for the calls it makes through the roles it is given.
+    - `private_investigations`: only the browser that submitted a video can open its investigation.
+    - `investigation_ttl_seconds`: after this, an investigation is deleted with its upload. In public mode
+      the oldest may be deleted earlier, to make room.
+    - `open_licence_only`: corpus files without an open licence in the manifest are not searched or served.
+
+    Visitors are told apart by the last address in X-Forwarded-For. That is right directly behind Cloud
+    Run, which adds it. Elsewhere, check what the proxy does.
     """
+    public = _is_set("ORIGIN_PUBLIC_MODE") and os.environ["ORIGIN_PUBLIC_MODE"].strip() != "0"
+    public = public if public_mode is None else public_mode
+    if (public if require_gemini_key is None else require_gemini_key) and not _is_set("GEMINI_API_KEY"):
+        raise RuntimeError("GEMINI_API_KEY is not set, and this app must not run without a Gemini key")
+    if public and fixture_mode:
+        raise ValueError("a public app must not replay a recording as if it were an investigation")
+    private = public if private_investigations is None else private_investigations
+    open_only = public if open_licence_only is None else open_licence_only
+    clock = clock or (lambda: datetime.now(UTC))
+    if public:
+        if max_upload_bytes is None:
+            max_upload_bytes = PUBLIC_UPLOAD
+        if max_duration_seconds is None:
+            max_duration_seconds = PUBLIC_DURATION
+        if visitor_daily_model_limit is None:
+            visitor_daily_model_limit = _daily("ORIGIN_VISITOR_DAILY_MODEL_CALLS", PUBLIC_VISITOR_CALLS)
+        if global_daily_model_limit is None:
+            global_daily_model_limit = _daily("ORIGIN_GLOBAL_DAILY_MODEL_CALLS", PUBLIC_GLOBAL_CALLS)
+        if investigation_ttl_seconds is None:
+            investigation_ttl_seconds = PUBLIC_TTL
+    limits = _run.Limits(
+        upload_bytes=max_upload_bytes,
+        duration=max_duration_seconds,
+        decoding=PUBLIC_DECODING if public else None,
+        intake=PUBLIC_INTAKE if public else None,
+        waiting=PUBLIC_WAITING if public else None,
+    )
+
     data_dir = Path(data_dir or os.environ.get("ORIGIN_DATA_DIR") or "data")
     data_dir.mkdir(parents=True, exist_ok=True)
     media_dir = Path(media_dir) if media_dir else data_dir / "media"
+    own = None
+    if private or investigation_ttl_seconds is not None:
+        if ledger is not None or fixture_mode:
+            raise ValueError("private and expiring investigations need a ledger that can delete them")
+        own = ledger = _public.PrivateLedger(
+            data_dir, clock, investigation_ttl_seconds, private, PUBLIC_STORED if public else None
+        )
     ledger = ledger or Ledger(data_dir / "ledger.sqlite")
+    quota = None
+    if visitor_daily_model_limit is not None or global_daily_model_limit is not None:
+        folder = Path(quota_dir or os.environ.get("ORIGIN_QUOTA_DIR") or data_dir)
+        quota = _public.Quota(
+            folder / "model-calls.json", clock, visitor_daily_model_limit, global_daily_model_limit
+        )
     corpus = investigations = None
     if corpus_dir is not None or pipeline is not None:
         if fixture_mode:
             raise ValueError("fixture_mode replays a recording; it cannot be combined with a real pipeline")
         given = {"perceiver": perceiver, "interpreter": interpreter, "skeptic": skeptic}
         roles = {name: role for name, role in given.items() if role is not None}
-        corpus = _run.Corpus(corpus_dir, manifest_path) if corpus_dir is not None else None
-        investigations = _run.Investigations(ledger, data_dir, pipeline, corpus, roles)
+        if quota is not None and pipeline is None and not roles:
+            roles = _gemini_roles()
+        corpus = _run.Corpus(corpus_dir, manifest_path, open_only) if corpus_dir is not None else None
+        investigations = _run.Investigations(
+            ledger, data_dir, pipeline, corpus, roles, limits, quota, clock
+        )
         if policies is None:
             policies = {
                 name: ConnectorPolicy(connector=name, may_fetch_media=True, may_persist=True)
@@ -158,10 +268,27 @@ def create_app(
 
     app = FastAPI(title="Origin")
     app.state.investigations = investigations  # the demo starts its runs through this too
+    app.state.public = public
+    if own is not None or quota is not None:
+        app.add_middleware(_public.Identify, sessions=private, lifetime=investigation_ttl_seconds)
     app.add_middleware(LimitBody, upload_limit=max_upload)
     app.add_middleware(_MarkFixture, default=fixture_mode)  # added last, so it wraps the limit too
 
+    @app.exception_handler(_public.Exhausted)
+    def exhausted(_: Request, error: _public.Exhausted) -> JSONResponse:
+        return JSONResponse({"detail": str(error)}, 429)
+
+    @app.exception_handler(_public.Busy)
+    def busy(_: Request, error: _public.Busy) -> JSONResponse:
+        return JSONResponse({"detail": str(error)}, 503, headers={"Retry-After": "60"})
+
     def events_of(request: Request, investigation_id: str) -> list[LedgerEvent]:
+        if own is not None:
+            sender = _public.visitor()
+            if not own.admits(investigation_id, sender.session if sender else None):
+                if investigations is not None:
+                    investigations.clean()
+                raise HTTPException(404, "no such investigation, or it has expired")
         events = list(ledger.read(investigation_id))
         if not events:
             raise HTTPException(404, "no such investigation")
@@ -269,7 +396,7 @@ def create_app(
     @app.get("/investigations/{investigation_id}/media/{asset_id}")
     def media(request: Request, investigation_id: str, asset_id: str) -> Response:
         found = report_of(request, investigation_id)
-        file = _media.locate(found, asset_id, policies, data_dir, media_dir, corpus)
+        file = _media.locate(found, asset_id, policies, data_dir, media_dir, corpus, open_only)
         return _media.serve(file, request.headers.get("range"))
 
     @app.get("/investigations/{investigation_id}/export.otio")
@@ -286,6 +413,9 @@ def create_app(
     @app.post("/investigations/{investigation_id}/questions")
     def ask(request: Request, investigation_id: str, body: Question) -> Answer:
         found = report_of(request, investigation_id)
+        if quota is not None:
+            # Answering asks no model yet, so it is refused past the limit but not counted.
+            quota.check(_public.visitor().address)
         return _answer(found, request.state.fixture)
 
     return app

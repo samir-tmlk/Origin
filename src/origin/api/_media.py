@@ -17,9 +17,12 @@ from fastapi.responses import StreamingResponse
 
 from origin.contracts import ConnectorPolicy, MediaAsset, Report
 
+from ._public import is_open_licence
+
 SUBMISSION_CONNECTOR = "submission"  # the policy name that governs serving a user's own upload
 _ASSET_ID = re.compile(r"[A-Za-z0-9_][A-Za-z0-9._-]{0,127}")
-_RANGE = re.compile(r"bytes=(\d{0,18})-(\d{0,18})", re.ASCII)
+_CONTENT_ID = re.compile(r"asset-[0-9a-f]{16}")  # an id that says which bytes it stands for
+_RANGE =re.compile(r"bytes=(\d{0,18})-(\d{0,18})", re.ASCII)
 _CHUNK = 64 * 1024
 _FOLDER = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW
 _FILE = os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK  # without O_NONBLOCK, a named pipe would hang
@@ -29,6 +32,7 @@ class Files(Protocol):
     """Source files kept outside the media directory, by source id."""
 
     def files(self) -> Mapping[str, Path]: ...
+    def checksum(self, source_id: str) -> str | None: ...
 
 
 class OpenFile(NamedTuple):
@@ -114,7 +118,8 @@ def _submission_file(submission: MediaAsset, data_dir: Path, media_dir: Path) ->
 
 def _corpus_file(report: Report, asset_id: str, corpus: Files) -> OpenFile | None:
     """The corpus file of a source, if it still holds the bytes that were searched. The operator fills
-    that folder and may use links in it, so content decides what is served, not a name."""
+    that folder and may use links in it, so content decides what is served, not a name. For an asset id
+    that does not name its content, the checksum in the manifest does."""
     try:
         files = corpus.files()
         names = [s.id for s in report.sources if s.asset_id == asset_id and s.id in files]
@@ -122,7 +127,12 @@ def _corpus_file(report: Report, asset_id: str, corpus: Files) -> OpenFile | Non
     except (IndexError, OSError, RuntimeError, ValueError):
         return None
     file = _open(path.parent, path.name)
-    if file is None or f"asset-{(_sha256(file) or '')[:16]}" == asset_id:
+    if file is None:
+        return None
+    digest = _sha256(file) or ""
+    if f"asset-{digest[:16]}" == asset_id:
+        return file
+    if digest and not _CONTENT_ID.fullmatch(asset_id) and digest == corpus.checksum(names[0]):
         return file
     file.handle.close()
     return None
@@ -135,8 +145,10 @@ def locate(
     data_dir: Path,
     media_dir: Path,
     corpus: Files | None = None,
+    open_only: bool = False,
 ) -> OpenFile:
-    """The open file behind an asset of this investigation. 404 if unknown, 403 if policy forbids it."""
+    """The open file behind an asset of this investigation. 404 if unknown, 403 if policy forbids it or,
+    with `open_only`, if it belongs to a source that is not under an open licence."""
     submission = report.investigation.submission
     connectors = {s.connector for s in report.sources if s.asset_id == asset_id}
     if asset_id == submission.id:
@@ -147,6 +159,9 @@ def locate(
         policy = policies.get(name)
         if policy is None or not (policy.may_fetch_media and policy.may_persist):
             raise HTTPException(403, f"connector policy does not allow serving media from {name!r}")
+    licences = [s.licence for s in report.sources if s.asset_id == asset_id]
+    if open_only and asset_id != submission.id and not all(map(is_open_licence, licences)):
+        raise HTTPException(403, "only openly licensed sources are served")
     file = None
     if asset_id == submission.id:
         file = _submission_file(submission, data_dir, media_dir)
