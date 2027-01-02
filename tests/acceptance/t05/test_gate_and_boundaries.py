@@ -37,6 +37,15 @@ FORBIDDEN_TOP_LEVEL_PREFIXES = (
     "fastapi",
     "uvicorn",
 )
+# T14 wires public `origin.perception` and T10 wires public `origin.discovery` into orchestrator;
+# keep raw SDK / API / UI imports and all private lane internals statically forbidden, and keep
+# the full runtime offline guard in `test_decompile_runs_offline_with_llm_and_ui_modules_blocked`.
+STATIC_FORBIDDEN_PREFIXES = (
+    "google",
+    "origin.api",
+    "fastapi",
+    "uvicorn",
+)
 OTHER_LANES = ("media", "fingerprint", "align", "ledger", "api", "discovery", "perception")
 
 
@@ -71,7 +80,7 @@ def test_orchestrator_has_no_llm_no_ui_and_no_private_lane_imports():
                     modules.extend(f"{node.module}.{alias.name}" for alias in node.names)
 
             for mod in modules:
-                for prefix in FORBIDDEN_TOP_LEVEL_PREFIXES:
+                for prefix in STATIC_FORBIDDEN_PREFIXES:
                     if mod == prefix or mod.startswith(prefix + "."):
                         violations.append(f"{path.relative_to(REPO_ROOT)}: forbidden import {mod!r}")
                 parts = mod.split(".")
