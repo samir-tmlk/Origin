@@ -6,6 +6,7 @@ Both connectors only list pages. Neither supplies media, so a hit is a lead and 
 import math
 import os
 import re
+import socket
 import stat
 import weakref
 from base64 import b64encode
@@ -195,8 +196,13 @@ class CloudVisionFrameConnector(BaseConnector):
         try:
             url = httpx.URL(value)
             public_address(url, cite_only=True)
-        except (httpx.InvalidURL, ValueError, OSError):
+        except (httpx.InvalidURL, ValueError, PermissionError):
             return None
+        except socket.gaierror as error:
+            # A missing host or address disqualifies this URL. Resolver failures fail the search.
+            if error.errno in (socket.EAI_NONAME, getattr(socket, "EAI_NODATA", socket.EAI_NONAME)):
+                return None
+            raise
         return str(url)
 
     @staticmethod

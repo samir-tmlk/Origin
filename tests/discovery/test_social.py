@@ -28,7 +28,9 @@ OUTSIDE = encode("JPEG", color=(200, 0, 0))
 def replay(monkeypatch):
     def resolve(host, port, **kwargs):
         if host == b"gone.test":
-            raise socket.gaierror("fixture: no such host")
+            raise socket.gaierror(socket.EAI_NONAME, "fixture: no such host")
+        if host == b"unavailable.test":
+            raise socket.gaierror(socket.EAI_AGAIN, "fixture: temporary resolver failure")
         address = "10.0.0.1" if host == b"internal.test" else "93.184.216.34"
         return [(socket.AF_INET, socket.SOCK_STREAM, 6, "", (address, port))]
 
@@ -289,6 +291,17 @@ def test_vision_closes_what_it_opens(replay, tmp_path, monkeypatch):
     assert opened[0] not in closed
     del connector
     assert sorted(closed) == sorted(opened)
+
+
+def test_vision_reports_temporary_dns_failure_for_a_matching_page(replay, tmp_path):
+    (tmp_path / "frame.jpg").write_bytes(JPEG)
+    pages = [{"url": "https://unavailable.test/"}]
+    calls = replay({"responses": [{"webDetection": {"pagesWithMatchingImages": pages}}]})
+    connector = CloudVisionFrameConnector(tmp_path, api_key="fixture-key")
+    with pytest.raises(socket.gaierror) as error:
+        connector.search(frame_lead("frame.jpg"))
+    assert error.value.errno == socket.EAI_AGAIN
+    assert len(calls) == 1
 
 
 def test_vision_lists_youtube_pages_once_but_never_youtube_media(replay, tmp_path):
