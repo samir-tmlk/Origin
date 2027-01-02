@@ -1,8 +1,10 @@
 """The investigation loop. Every connector and model here is synthetic; no network is used."""
 
+import contextlib
 import shutil
 import sys
 import tempfile
+import time
 from datetime import UTC, datetime
 from pathlib import Path
 
@@ -23,9 +25,18 @@ from origin.contracts import (
     Timeline,
 )
 from origin.ledger import Ledger, fold_report
-from origin.orchestrator import Budget, investigate
+from origin.media import Media
+from origin.orchestrator import Budget, _Bench, investigate
 from origin.orchestrator.__main__ import main
-from origin.orchestrator.budget import BudgetSpent, Meter, MeteredPerceiver, MeteredSkeptic
+from origin.orchestrator.budget import (
+    FAILED_DOWNLOAD,
+    UNKNOWN_SECONDS,
+    VIDEO_TOKENS,
+    BudgetSpent,
+    Meter,
+    MeteredPerceiver,
+    MeteredSkeptic,
+)
 from origin.orchestrator.loop import CANDIDATES_PER_SEARCH, MAX_FAILURES, Search
 from origin.orchestrator.record import Record
 
@@ -93,7 +104,7 @@ class EmptyBench:
 
     def __init__(self, *blocks):
         self.blocks = blocks or [Block(query=Interval(start=0, end=12))]
-        self.added = []
+        self.added, self.unfinished = [], set()
 
     def add(self, sources, refused=None):
         self.added += sources
@@ -106,9 +117,9 @@ class EmptyBench:
         return Timeline(submission_asset_id="asset-sub", duration=12, blocks=self.blocks), []
 
 
-def search(connectors, viewer, bench=None, **budget):
+def search(connectors, viewer, bench=None, clock=time.monotonic, **budget):
     run = Investigation(id="inv", submission=SUBMISSION, state="running", created_at=datetime.now(UTC))
-    meter = Meter(Budget(**budget))
+    meter = Meter(Budget(**budget), clock)
     record = Record(run, None)
     loop = Search(bench or EmptyBench(), record, meter, connectors, MeteredPerceiver(viewer, meter))
     return loop, record, loop.run({})
@@ -177,18 +188,124 @@ def test_metadata_that_may_not_be_kept_is_not_in_the_ledger(sources, montage, tm
     fold_report(ledger.read("inv-1"))
 
 
-def test_downloads_are_removed_and_other_files_are_not(sources, montage, tmp_path):
-    with tempfile.NamedTemporaryFile(suffix=".mp4", delete=False) as out:
-        download = Path(out.name)
-    shutil.copyfile(sources["two"], download)
-    kept = tmp_path / "kept.mp4"
-    shutil.copyfile(sources["one"], kept)
-    archive = Archive(
-        lambda _: [listed("kept"), listed("download")], {"kept": kept, "download": download}
+@pytest.fixture
+def temporary(tmp_path, monkeypatch):
+    """A temporary folder that nothing else uses."""
+    folder = tmp_path / "temporary"
+    folder.mkdir()
+    monkeypatch.setattr(tempfile, "tempdir", str(folder))
+    return folder
+
+
+class Downloader(Archive):
+    """Leaves a new copy in the temporary folder, as the connectors in `origin.discovery` do."""
+
+    def fetch(self, source):
+        original = super().fetch(source)
+        with tempfile.NamedTemporaryFile(delete=False) as out:
+            out.write(original.read_bytes())
+        return Path(out.name)
+
+
+def test_downloads_are_removed(sources, montage, temporary):
+    archive = Downloader(lambda _: [listed("download")], {"download": sources["two"]})
+    report = investigate(
+        montage, {"one": sources["one"]}, connectors=[archive], perceiver=Viewer(lead("anything"))
     )
-    report = investigate(montage, {}, connectors=[archive], perceiver=Viewer(lead("anything")))
-    assert names(report) == {"kept", "download"}
-    assert kept.exists() and not download.exists()
+    assert names(report) == {"one", "download"}
+    assert not list(temporary.iterdir())
+
+
+def test_files_that_were_there_before_are_never_removed(sources, montage, temporary):
+    submission, corpus, other = (temporary / f"{name}.mp4" for name in ("submission", "corpus", "other"))
+    for original, copy in ((montage, submission), (sources["one"], corpus), (sources["two"], other)):
+        shutil.copyfile(original, copy)
+    files = {"itself": submission, "again": corpus, "other": other}
+    archive = Archive(lambda _: [listed(name) for name in files], files)
+    report = investigate(
+        submission, {"one": corpus}, connectors=[archive], perceiver=Viewer(lead("anything"))
+    )
+    assert names(report) == {"one", "other"}
+    assert sorted(temporary.iterdir()) == sorted(files.values())
+
+
+def test_a_file_that_cannot_be_removed_does_not_cost_the_report(sources, montage, temporary, monkeypatch):
+    def refuse(self, missing_ok=False):
+        raise PermissionError("synthetic")
+
+    archive = Downloader(lambda _: [listed("download")], {"download": sources["two"]})
+    with monkeypatch.context() as patch:
+        patch.setattr(Path, "unlink", refuse)
+        report = investigate(
+            montage, {"one": sources["one"]}, connectors=[archive], perceiver=Viewer(lead("anything"))
+        )
+    assert names(report) == {"one", "download"} and report.investigation.state == "complete"
+
+
+def test_a_folder_instead_of_a_file_is_a_failed_fetch(sources, montage, temporary):
+    def fetch(source):
+        folder = temporary / "folder"
+        folder.mkdir()
+        return folder
+
+    archive = Archive(lambda _: [listed("odd")])
+    archive.fetch = fetch
+    report = investigate(
+        montage, {"one": sources["one"]}, connectors=[archive], perceiver=Viewer(lead("anything"))
+    )
+    assert report.investigation.state == "partial" and names(report) == {"one", None}
+
+
+class Boaster(Viewer):
+    """A Skeptic that adds a claim of its own."""
+
+    def __init__(self, status):
+        super().__init__()
+        self.status = status
+
+    def challenge(self, finding, evidence):
+        statement = f"{finding.statement}. It was first published by Jane Doe"
+        return finding.model_copy(update={"statement": statement, "status": self.status})
+
+
+@pytest.mark.parametrize("status", [Status.SUPPORTED, Status.PARTIAL])
+def test_the_skeptic_adds_no_claim_to_a_measured_match(sources, montage, status):
+    report = investigate(montage, {"one": sources["one"]}, skeptic=Boaster(status))
+    (finding,) = report.findings
+    assert "same picture as one" in finding.statement and "Jane Doe" not in finding.statement
+    lowered = status is not Status.SUPPORTED
+    assert finding.status is status and finding.interpretation is lowered
+    # Its reason is still told, as its own words.
+    quoted = [note for note in report.unresolved if "Jane Doe" in note]
+    assert len(quoted) == lowered and all("not checked" in note for note in quoted)
+
+
+def test_no_local_source_is_compared_once_time_is_up(sources, montage):
+    report = investigate(montage, {"one": sources["one"]}, budget=Budget(wall_seconds=0))
+    assert names(report) == {None} and not report.sources
+    assert report.stop_reason == "Wall time budget (0 s) spent"
+    assert report.searched_scope == ["Local corpus (0 sources)"]
+    assert any("1 of 1 local sources were not completely compared" in note for note in report.unresolved)
+
+
+def test_what_was_measured_before_time_ran_out_stands(sources, montage):
+    submission, files = Media().ingest(montage), {name: sources[name] for name in ("one", "two")}
+    attributed = []
+    for allowed in range(40):
+        asked = iter(range(allowed))
+        bench = _Bench(submission, lambda asked=asked: None if next(asked, None) is not None else "late")
+        _, matches, _ = bench.add(files)
+        timeline, _ = bench.timeline()
+        found = {block.source_id for block in timeline.blocks} - {None}
+        assert found <= {match.source_id for match in matches}
+        assert found | bench.unfinished == set(files)  # every source was compared, or is said not to have been
+        attributed.append(len(found))
+        if not bench.unfinished:
+            break
+        with pytest.raises(BudgetSpent):
+            bench.passage("one", Interval(start=0, end=1), montage.parent)
+    assert not bench.unfinished
+    assert attributed == sorted(attributed) and set(attributed) == {0, 1, 2}
 
 
 def test_a_copy_of_the_submission_or_of_a_known_source_explains_nothing(sources, montage):
@@ -277,6 +394,35 @@ def test_only_the_first_results_of_a_search_are_examined():
     assert loop.scope()[1] == f"archive (searches: 1, candidates examined: {CANDIDATES_PER_SEARCH})"
 
 
+def test_nothing_is_measured_after_a_download_that_took_all_the_time():
+    now, bench = [0.0], EmptyBench()
+
+    class Slow(Archive):
+        def fetch(self, source):
+            now[0] += 10
+            return super().fetch(source)
+
+    slow = Slow(lambda _: [listed("first"), listed("second")], dict.fromkeys(("first", "second"), Path(__file__)))
+    bench.holds = lambda path: pytest.fail("the file was examined")
+    loop, record, reason = search([slow], Viewer(lead("a")), bench, lambda: now[0], wall_seconds=5)
+    assert reason == "Wall time budget (5 s) spent" and not record.failed
+    assert len(slow.fetched) == 1 and not bench.added
+    assert any("first was fetched but not compared: Wall time" in note for note in loop.unresolved())
+
+
+def test_failed_downloads_use_up_the_budget():
+    class Broken(Archive):
+        def fetch(self, source):
+            super().fetch(source)
+            raise OSError("synthetic reset after most of the file")
+
+    broken = Broken(lambda wanted: [listed(f"{wanted.value}-{i}") for i in range(4)])
+    limit = 2 * FAILED_DOWNLOAD
+    _, record, reason = search([broken], Viewer(lead("a"), lead("b")), downloaded_bytes=limit)
+    assert len(broken.fetched) == 2 and record.failed
+    assert reason.startswith(f"Downloaded bytes budget ({limit}) spent, counting {FAILED_DOWNLOAD} for each")
+
+
 def test_an_impossible_priority_does_not_decide_the_order():
     archive = Archive()
     search([archive], Viewer(lead("nan", float("nan")), lead("huge", 9e9), lead("good", 1.0), lead("low", 0.1)))
@@ -297,6 +443,34 @@ def test_tokens_are_estimated_for_a_port_that_does_not_count_them():
     with pytest.raises(BudgetSpent, match="Model token budget"):
         perceiver.observe(other, "other")  # known in advance to be too long for what is left
     assert viewer.watched == ["asset-sub"] and meter.refused
+
+
+@pytest.mark.parametrize("fails", [False, True])
+def test_watching_a_url_is_never_free(fails):
+    class Blank(Viewer):
+        def observe(self, asset_or_url, ref_id):
+            self.watched.append(ref_id)
+            if fails:
+                raise RuntimeError("synthetic outage")
+            return []
+
+    def watch_ten(tokens):
+        meter, viewer = Meter(Budget(model_tokens=tokens)), Blank()
+        perceiver = MeteredPerceiver(viewer, meter)
+        for i in range(10):
+            with contextlib.suppress(BudgetSpent, RuntimeError):
+                perceiver.observe(f"https://example.test/{i}", f"clip-{i}")
+        return len(viewer.watched), meter.tokens
+
+    each = UNKNOWN_SECONDS * VIDEO_TOKENS
+    assert watch_ten(1) == (0, 0)
+    assert watch_ten(2 * each) == (2, 2 * each)
+
+
+def test_a_url_that_shows_to_be_long_is_charged_for_its_length():
+    meter = Meter(Budget())
+    MeteredPerceiver(Viewer(seen=[seen(3590, 3600, "the end")]), meter).observe("https://example.test/1", "clip")
+    assert meter.tokens >= 3600 * VIDEO_TOKENS
 
 
 def test_a_failed_call_is_paid_for():

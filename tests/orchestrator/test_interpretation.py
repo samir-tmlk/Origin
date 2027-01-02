@@ -376,7 +376,11 @@ def test_an_investigation_uses_gemini_within_its_budget(sources, tmp_path, gemin
         explained, matched = report.findings
         assert "if it is safe" in explained.statement and "the same picture as one" in matched.statement
         assert {f.status for f in report.findings} == {Status.PARTIAL}
-        assert report.stop_reason == "Every interval attributed" and not report.unresolved
+        assert report.stop_reason == "Every interval attributed"
+        # Why a measured match was lowered is told apart from the match, as the Skeptic's own words.
+        (lowered,) = report.unresolved
+        assert "lowered the match with one" in lowered and "too weak for the wording" in lowered
+        assert "too weak for the wording" not in matched.statement
     else:
         assert not gemini and not report.findings
         assert "Model token budget (0) spent" in report.stop_reason

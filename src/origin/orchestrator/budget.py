@@ -1,7 +1,8 @@
 """What one investigation may spend, and the meter that refuses anything beyond it.
 
 Limits are checked before each step. A call in progress is not interrupted, and a port does not say in
-advance how large a download is, so the last step can overrun its limit. Nothing starts after that.
+advance how large a download is, so the last step can overrun its limit. Nothing starts after that, except
+putting together the report from what is there. What cannot be known is charged high, never as nothing.
 """
 
 import time
@@ -16,6 +17,10 @@ from origin.contracts import EditOperation, Evidence, Finding, Lead, MediaAsset,
 # media resolution and 300 at high (ai.google.dev/gemini-api/docs/tokens, read 2027-01-02).
 VIDEO_TOKENS = 300
 CHARACTERS_PER_TOKEN = 4
+UNKNOWN_SECONDS = 600  # charged at least for watching a URL, which does not say how long its video is
+# Charged for a fetch that failed, which does not say what it transferred: the most that the connectors in
+# origin.discovery transfer for one file.
+FAILED_DOWNLOAD = 512 * 1024**2
 
 
 class Budget(BaseModel):
@@ -47,6 +52,7 @@ class Meter:
         self.tokens = 0
         self.estimated = False  # some port did not say what it used
         self.downloaded = 0
+        self.failed_downloads = 0
         self.searches: Counter[str] = Counter()  # by connector name
         self.refused: dict[str, None] = {}  # why something was left undone, in order
         self._clock = clock
@@ -67,7 +73,20 @@ class Meter:
 
     def downloads(self) -> str | None:
         limit = self.budget.downloaded_bytes
-        return f"Downloaded bytes budget ({limit}) spent" if self.downloaded >= limit else None
+        if self.downloaded < limit:
+            return None
+        counted = f", counting {FAILED_DOWNLOAD} for each failed download" if self.failed_downloads else ""
+        return f"Downloaded bytes budget ({limit}) spent{counted}"
+
+    def download_failed(self) -> None:
+        self.downloaded += FAILED_DOWNLOAD
+        self.failed_downloads += 1
+
+    def out_of_time(self) -> str | None:
+        """`wall`, asked by a step that is left undone if there is a reason."""
+        if reason := self.wall():
+            self.refuse(reason)
+        return reason
 
     def refuse(self, reason: str) -> None:
         self.refused[reason] = None
@@ -79,6 +98,7 @@ class Meter:
 
         `about` estimates what goes in and `size` what came out, for a port without `tokens_used`.
         """
+        about = max(about, 1)  # no call is free
         before = _counted(port)
         reason = self.wall() or self.models()
         if not reason and before is None and self.tokens + about > self.budget.model_tokens:
@@ -113,11 +133,11 @@ class MeteredPerceiver:
         if key not in self._seen:
 
             def size(seen: list[Observation]) -> int:
-                # How long a video behind a URL is only shows in what was reported about it.
-                length = 0 if held else max((o.interval.end for o in seen), default=0)
-                return _text(*seen) + round(length * VIDEO_TOKENS)
+                # What was reported can show that a video behind a URL is longer than was charged for.
+                end = 0 if held else max((o.interval.end for o in seen), default=0)
+                return _text(*seen) + round(max(end - UNKNOWN_SECONDS, 0) * VIDEO_TOKENS)
 
-            about = round(asset_or_url.duration * VIDEO_TOKENS) if held else 0
+            about = round((asset_or_url.duration if held else UNKNOWN_SECONDS) * VIDEO_TOKENS)
             self._seen[key] = self._meter.ask(
                 self._port, lambda: self._port.observe(asset_or_url, ref_id), about, size
             )

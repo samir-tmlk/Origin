@@ -6,7 +6,6 @@ the submission. Titles, quotations and everything else from outside is only ever
 
 import math
 import re
-import tempfile
 from collections import Counter
 from collections.abc import Sequence
 from datetime import UTC, datetime
@@ -34,8 +33,9 @@ from origin.contracts import (
 )
 
 from .budget import BudgetSpent, Meter
+from .downloads import Downloads
 from .ids import content_id
-from .interpret import NEAR, apart, challenged, failure_reason, reading_of, seconds, watch
+from .interpret import MAX_REASON, NEAR, apart, challenged, failure_reason, reading_of, seconds, watch
 from .record import METADATA, Record
 
 MIN_GAP = 1.0  # seconds; a shorter unattributed interval is reported but not searched for
@@ -51,6 +51,7 @@ class Bench(Protocol):
     """Holds the submission and measures files against it."""
 
     submission: MediaAsset
+    unfinished: set[str]  # sources whose comparison was cut short because time ran out
 
     def add(
         self, sources: dict[str, Path], refused: dict[str, str] | None = None
@@ -89,14 +90,6 @@ def _touches(a: Interval, b: Interval) -> bool:
     return min(a.end, b.end) - max(a.start, b.start) > EPSILON
 
 
-def _discard(path: Path, source: Source) -> None:
-    """Remove a download. Connectors leave those directly in the temporary folder; a file that lies anywhere
-    else, or that the source itself names, belongs to someone."""
-    temporary = path.parent.resolve() == Path(tempfile.gettempdir()).resolve()
-    if temporary and not (source.url or "").startswith("file:"):
-        path.unlink(missing_ok=True)
-
-
 class Search:
     def __init__(
         self,
@@ -123,7 +116,7 @@ class Search:
         self._candidates: Counter[str] = Counter()  # examined, by connector name
         self._compared = 0  # sources other than the local corpus whose media was measured
         self._local = 0
-        self._downloads: list[tuple[Path, Source]] = []
+        self._downloads = Downloads()
 
     def run(self, sources: dict[str, Path]) -> str:
         """Returns why it stopped."""
@@ -136,8 +129,7 @@ class Search:
         return reason
 
     def close(self) -> None:
-        for path, source in self._downloads:
-            _discard(path, source)
+        self._downloads.remove()
 
     def scope(self) -> list[str]:
         scope = [f"Local corpus ({self._local} sources)"]
@@ -165,7 +157,13 @@ class Search:
         self._record.stage(stage="local_search", sources=len(sources))
         refused: dict[str, str] = {}
         catalog, matches, evidence = self._bench.add(sources, refused)
-        self._local = len(catalog)
+        unfinished = self._bench.unfinished & set(sources)
+        self._local = sum(source.id not in unfinished for source in catalog)
+        if unfinished:
+            self.notes.append(
+                f"{len(unfinished)} of {len(sources)} local sources were not completely compared: "
+                f"{self._meter.wall()}"
+            )
         self._ids.update(sources)
         for source_id, why in refused.items():
             self._record.failure(f"local source {source_id}", why)
@@ -219,6 +217,8 @@ class Search:
             return "Every interval attributed"
         if all(gap.end - gap.start < MIN_GAP for gap in gaps):
             return f"Every unattributed interval left is shorter than {MIN_GAP:g} s, too short to search for"
+        if self._bench.unfinished and (reason := self._meter.wall()):
+            return reason
         if not self._connectors:
             return "Local search complete; there was no connector to search further"
         if reason := self._meter.wall():
@@ -441,25 +441,37 @@ class Search:
             self._meter.refuse(reason)
             self.notes.append(f"{source.id} was found but not fetched: {reason}")
             return False
+        wanted = hit.model_copy(update={"connector": source.connector, "asset_id": None})
         try:
-            path = connector.fetch(hit.model_copy(update={"connector": source.connector, "asset_id": None}))
-            if path is None:
-                self.notes.append(f"{source.id} was found but not compared: its media is not available")
-                return False
-            path = Path(path)
-            self._downloads.append((path, hit))
-            self._meter.downloaded += path.stat().st_size
+            fetched = self._downloads.fetch(connector, wanted)
+        except Exception as error:  # noqa: BLE001 - as above
+            self._meter.download_failed()
+            self._record.failure(policy.connector, f"fetching {source.id}: {failure_reason(error)}")
+            return False
+        if fetched is None:
+            self.notes.append(f"{source.id} was found but not compared: its media is not available")
+            return False
+        path, size = fetched
+        self._meter.downloaded += size
+        if reason := self._meter.out_of_time():
+            self.notes.append(f"{source.id} was fetched but not compared: {reason}")
+            return False
+        try:
             held = self._bench.holds(path)
             if held is None:
-                (local,), matches, evidence = self._bench.add({source.id: path})
-                source.asset_id = local.asset_id
+                catalog, matches, evidence = self._bench.add({source.id: path})
+                for local in catalog:  # none if time ran out
+                    source.asset_id = local.asset_id
             else:
                 source.asset_id, matches, evidence = held, [], []
                 self.notes.append(f"{source.id} is a copy of a file that was already compared")
         except Exception as error:  # noqa: BLE001 - files from outside can break anything that reads them
             self._record.failure(policy.connector, f"examining {source.id}: {failure_reason(error)}")
             return False
-        self._compared += held is None
+        if source.id in self._bench.unfinished:
+            self.notes.append(f"{source.id} was not completely compared: {self._meter.wall()}")
+        elif held is None:
+            self._compared += 1
         self._record.source(source, policy.may_persist)
         if matches or evidence:
             self._accept(matches, evidence)
@@ -471,10 +483,14 @@ def attributions(
 ) -> list[str]:
     """Propose one finding for each source on the timeline, and record those that were challenged.
 
-    Returns what was left unchallenged. That withholds the finding, not the match: matches are measured.
+    Returns what was left unchallenged, and why a finding was lowered. Leaving one unchallenged withholds the
+    finding, not the match: matches are measured.
+
+    The statement says what was measured. The Skeptic decides its status but adds no words to it: nothing could
+    check those against the evidence. What it says about lowering one is only repeated as its own words.
     """
     timeline = search.timeline
-    skipped = []
+    notes = []
     for source_id in dict.fromkeys(block.source_id for block in timeline.blocks if block.source_id):
         blocks = [block for block in timeline.blocks if block.source_id == source_id]
         places = ", ".join(f"{seconds(b.query)} (there at {seconds(b.reference)})" for b in blocks)
@@ -496,8 +512,18 @@ def attributions(
                 reason = failure_reason(error)
                 record.failure("skeptic", f"challenging the match with {source_id}: {reason}")
             else:
-                # The proposal was never published, so there is nothing to supersede.
-                record.add("finding", verdict.model_copy(update={"id": proposed.id, "supersedes": None}))
+                if verdict.status is not proposed.status:
+                    status = verdict.status.value.replace("_", " ")
+                    said = " ".join(verdict.statement.removeprefix(statement).split())[:MAX_REASON]
+                    why = f"Its words, which were not checked: {said}" if said else "It gave no reason"
+                    notes.append(f"The Skeptic lowered the match with {source_id} to {status}. {why}")
+                    changes = {
+                        "statement": f"{statement} [Skeptic: status lowered to {status}]",
+                        "status": verdict.status,
+                        "interpretation": True,  # a lower status is a model's reading of the evidence
+                    }
+                    proposed = proposed.model_copy(update=changes)
+                record.add("finding", proposed)
                 continue
-        skipped.append(f"The measured match with {source_id} was not challenged: {reason}")
-    return skipped
+        notes.append(f"The measured match with {source_id} was not challenged: {reason}")
+    return notes

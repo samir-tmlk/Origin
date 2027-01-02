@@ -36,7 +36,7 @@ from origin.contracts import (
 from origin.fingerprint import Fingerprinter, Index
 from origin.media import Media
 
-from .budget import Budget, Meter, MeteredInterpreter, MeteredPerceiver, MeteredSkeptic
+from .budget import Budget, BudgetSpent, Meter, MeteredInterpreter, MeteredPerceiver, MeteredSkeptic
 from .decode import FPS, Stills, cut, read_sound, read_stills
 from .framing import Framing, Part, clock, measure, parts
 from .ids import content_id
@@ -52,6 +52,9 @@ GEMINI_SETTINGS = ("GEMINI_API_KEY", "ORIGIN_MODEL_PERCEPTION", "ORIGIN_MODEL_RE
 
 _media: ports.Media = Media()
 _printer: ports.Fingerprinter = Fingerprinter()
+
+# Asked before each step, with the sources it is about. True if time has run out and the step must be skipped.
+_RanOut = Callable[..., bool]
 
 
 class _Indexed(NamedTuple):
@@ -201,16 +204,24 @@ def _extended(
 
 
 def _heard_out(
-    submission: MediaAsset, indexed: dict[str, _Indexed], catalog: list[Source], matches: list[Correspondence]
+    submission: MediaAsset,
+    indexed: dict[str, _Indexed],
+    catalog: list[Source],
+    matches: list[Correspondence],
+    ran_out: _RanOut,
 ) -> tuple[list[Correspondence], list[Evidence]]:
-    """Take sound matches as far as the source's sound measurably goes on, and no further."""
-    if not any(match.modality is Modality.AUDIO for match in matches):
+    """Take sound matches as far as the source's sound measurably goes on, and no further.
+
+    Once time has run out they keep the ends that their landmarks show.
+    """
+    audible = [match.source_id for match in matches if match.modality is Modality.AUDIO]
+    if not audible or ran_out(*audible):
         return matches, []
     heard = Spectrum.of(read_sound(Path(submission.path), submission.duration))
     sources = {source.id: source for source in catalog}
     out, evidence = [], []
     for match in matches:
-        if match.modality is Modality.AUDIO:
+        if match.modality is Modality.AUDIO and not ran_out(match.source_id):
             try:
                 reference = _reference_sound(indexed[match.source_id])
             except (OSError, ValueError, RuntimeError) as error:
@@ -295,6 +306,7 @@ def _reframed(
     catalog: list[Source],
     matches: list[Correspondence],
     earlier: list[Correspondence],
+    ran_out: _RanOut,
 ) -> tuple[list[Correspondence], list[Evidence], dict[str, list[_Framed]]]:
     """Compare pictures locally wherever a match names a source and a time. Returns the matches that hold.
 
@@ -302,9 +314,13 @@ def _reframed(
     whether it is cropped. Sound without a matching picture is only a lead: the picture is attributed if
     its own pixels agree, never because of the sound, and only for as long as they do. `earlier` matches,
     with sources added before, count as matching pictures but are not measured again.
+
+    Once time has run out, picture matches not yet compared locally are left out, and cropping is not measured.
     """
     if not matches:
         return [], [], {}
+    if ran_out(*(match.source_id for match in matches)):
+        return [match for match in matches if match.modality is Modality.AUDIO], [], {}
     stills = _submission_stills(submission)
     cuts = [shot.interval.start for shot in _media.shots(submission)][1:]
     sources = {source.id: source for source in catalog}
@@ -319,6 +335,8 @@ def _reframed(
     heard = [m for m in matches if m.modality is Modality.AUDIO]
     leads, evidence = [], []
     for match in seen:
+        if ran_out(match.source_id):
+            continue
         recognised = _recognised(match, query, prints[match.source_id])
         kept, unverified = parts(
             match, stills, pictures(match.source_id), cuts, submission.duration, recognised
@@ -340,6 +358,8 @@ def _reframed(
 
     added, framed = [], {}
     for lead in leads:
+        if ran_out(lead.source_id):
+            continue
         reference = pictures(lead.source_id)
         aligned = list(lead.evidence_ids)
         for framing in measure(
@@ -423,6 +443,7 @@ def _search(
     index: ports.Index,
     aligner: ports.Aligner,
     refused: dict[str, str] | None,
+    ran_out: _RanOut,
 ) -> tuple[
     dict[str, _Indexed], dict[str, list[Fingerprint]], list[Source], list[Correspondence], list[Evidence]
 ]:
@@ -436,6 +457,8 @@ def _search(
     matches = []
     evidence = []
     for source_id, path in sources.items():
+        if ran_out(source_id):
+            continue
         path = Path(path).resolve()
         try:
             version = _version(path)
@@ -456,7 +479,11 @@ def _search(
             )
         )
 
+    if ran_out(*indexed):
+        return indexed, matched, catalog, matches, evidence
     for source_id in index.candidates(query, limit=len(sources)):
+        if ran_out(source_id):
+            continue
         prints = index.get(source_id)
         aligned, proofs = aligner.align(query, source_id, prints)
         if aligned:
@@ -502,10 +529,15 @@ def _default_roles() -> tuple[Roles | None, str, bool]:
 
 
 class _Bench:
-    """Holds the submission and measures files against it. Sources can be added at any time."""
+    """Holds the submission and measures files against it. Sources can be added at any time.
 
-    def __init__(self, submission: MediaAsset):
+    `out_of_time` gives the reason once no step may start. Sources that this cuts short are in `unfinished`.
+    """
+
+    def __init__(self, submission: MediaAsset, out_of_time: Callable[[], str | None] = lambda: None):
         self.submission = submission
+        self.unfinished: set[str] = set()
+        self._out_of_time = out_of_time
         self._aligner: ports.Aligner = Aligner()
         self._query: list[Fingerprint] = []
         self._indexed: dict[str, _Indexed] = {}
@@ -513,14 +545,21 @@ class _Bench:
         self._framed: dict[str, list[_Framed]] = {}
         self._assets = {submission.id}
 
+    def _ran_out(self, *source_ids: str) -> bool:
+        if self._out_of_time() is None:
+            return False
+        self.unfinished.update(source_ids)
+        return True
+
     def add(
         self, sources: dict[str, Path], refused: dict[str, str] | None = None
     ) -> tuple[list[Source], list[Correspondence], list[Evidence]]:
         """The sources as `local` ones, and what was measured about them. Changes nothing if it raises.
 
-        An unreadable source goes into `refused` with the reason, if that is given.
+        An unreadable source goes into `refused` with the reason, if that is given. If time runs out, what was
+        measured by then is returned.
         """
-        if not sources:
+        if not sources or self._ran_out(*sources):
             return [], [], []
         submission = self.submission
         if not self._query:
@@ -533,12 +572,12 @@ class _Bench:
         with TemporaryDirectory(prefix="origin-index-") as folder:
             index: ports.Index = Index(folder)
             indexed, prints, catalog, matches, evidence = _search(
-                query, sources, index, self._aligner, refused
+                query, sources, index, self._aligner, refused, self._ran_out
             )
-        matches, measured = _heard_out(submission, indexed, catalog, matches)
+        matches, measured = _heard_out(submission, indexed, catalog, matches, self._ran_out)
         evidence.extend(measured)
         matches, measured, framed = _reframed(
-            submission, query, prints, indexed, catalog, matches, self._matches
+            submission, query, prints, indexed, catalog, matches, self._matches, self._ran_out
         )
         evidence.extend(measured)
         self._indexed |= indexed
@@ -561,6 +600,8 @@ class _Bench:
         return timeline, derived
 
     def passage(self, source_id: str, wanted: Interval, folder: Path) -> tuple[MediaAsset, Interval]:
+        if reason := self._out_of_time():
+            raise BudgetSpent(reason)
         source = self._indexed[source_id]
         held = Interval(start=wanted.start, end=min(wanted.end, source.duration))
         clip = folder / "passage.mp4"
@@ -665,7 +706,7 @@ def investigate(
     montage = Path(montage).resolve()
     version = _version(montage)
     submission = _media.ingest(montage)
-    bench = _Bench(submission)
+    bench = _Bench(submission, meter.out_of_time)
     record = Record(
         Investigation(
             id=investigation_id or str(uuid4()), submission=submission, created_at=started, state="running"
@@ -696,6 +737,7 @@ def investigate(
             model_tokens=meter.tokens,
             model_tokens_estimated=meter.estimated,
             downloaded_bytes=meter.downloaded,
+            failed_downloads=meter.failed_downloads,
             searches=dict(meter.searches),
         )
         record.stage(
