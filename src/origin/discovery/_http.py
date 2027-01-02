@@ -9,15 +9,18 @@ from tempfile import NamedTemporaryFile
 import httpcore
 import httpx
 
-_BLOCKED = ("youtube.com", "youtube-nocookie.com", "youtu.be", "googlevideo.com", "youtube.googleapis.com")
+_YOUTUBE_PAGES = ("youtube.com", "youtube-nocookie.com", "youtu.be")
+_YOUTUBE_MEDIA = ("googlevideo.com", "youtube.googleapis.com")
 _MAX_BYTES = 512 * 1024 * 1024
 
 
-def public_address(url: httpx.URL, *, domains: tuple[str, ...] = ()) -> str:
+def public_address(url: httpx.URL, *, domains: tuple[str, ...] = (), cite_only: bool = False) -> str:
+    """`cite_only` also accepts YouTube pages, for a URL that is listed but never requested."""
+    blocked = _YOUTUBE_MEDIA if cite_only else _YOUTUBE_PAGES + _YOUTUBE_MEDIA
     host = url.raw_host.decode("ascii").lower().rstrip(".")
     if url.scheme not in ("http", "https") or not host or url.userinfo or "%" in host:
         raise ValueError("Unsafe HTTP URL")
-    if any(host == d or host.endswith("." + d) for d in _BLOCKED):
+    if any(host == d or host.endswith("." + d) for d in blocked):
         raise PermissionError("YouTube media is blocked")
     if domains and (url.scheme != "https" or not any(host == d or host.endswith("." + d) for d in domains)):
         raise PermissionError("Blocked off-provider URL")
@@ -51,7 +54,9 @@ class _Transport(httpx.HTTPTransport):
 
 
 @contextmanager
-def response_for(url: httpx.URL, *, domains=(), headers=None, redirects=0):
+def response_for(url: httpx.URL, *, domains=(), headers=None, redirects=0, body=None):
+    """GET, or POST when there is a JSON body."""
+    method = "GET" if body is None else "POST"
     for hop in range(redirects + 1):
         address = public_address(url, domains=domains)
         with (
@@ -61,7 +66,7 @@ def response_for(url: httpx.URL, *, domains=(), headers=None, redirects=0):
                 timeout=20,
                 headers={"User-Agent": "Origin/0.0 (video discovery)"},
             ) as client,
-            client.stream("GET", url, headers=headers) as response,
+            client.stream(method, url, headers=headers, json=body) as response,
         ):
             if response.has_redirect_location and hop < redirects:
                 url = url.join(response.headers["location"])

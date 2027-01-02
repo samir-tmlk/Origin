@@ -1,3 +1,4 @@
+import os
 from abc import ABC, abstractmethod
 from datetime import UTC, datetime
 from hashlib import sha256
@@ -11,6 +12,16 @@ import httpx
 from origin.contracts.models import ConnectorPolicy, Lead, Source
 
 from ._http import response_for
+
+
+def read_key(explicit: str | None, variable: str, service: str) -> str:
+    key = (explicit or os.environ.get(variable) or "").strip()
+    if not key:
+        raise ValueError(f"Missing {service} API key")
+    if not (key.isascii() and key.isprintable()):
+        # The HTTP client would quote such a key in its own error.
+        raise ValueError(f"Malformed {service} API key")
+    return key
 
 
 class BaseConnector(ABC):
@@ -54,7 +65,7 @@ class BaseConnector(ABC):
                 self._cache[key] = monotonic() + self._cache_seconds, [s.model_copy() for s in hits]
             return hits
 
-    def _json(self, endpoint: str, *, params=None, headers=None) -> dict:
+    def _json(self, endpoint: str, *, params=None, headers=None, body=None) -> dict:
         # Called under the search lock. Failed calls also consume quota.
         limit = self._policy.daily_quota
         if limit is not None:
@@ -64,7 +75,10 @@ class BaseConnector(ABC):
             if self._calls >= limit:
                 raise RuntimeError(f"{self._policy.connector} daily quota exceeded")
             self._calls += 1
-        with response_for(httpx.URL(endpoint, params=params), headers=headers) as response:
+        url = httpx.URL(endpoint)
+        if params:
+            url = url.copy_merge_params(params)
+        with response_for(url, headers=headers, body=body) as response:
             response.read()
             data = response.json()
         if not isinstance(data, dict) or "error" in data:

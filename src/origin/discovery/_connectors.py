@@ -1,4 +1,3 @@
-import os
 import re
 from datetime import datetime
 from pathlib import Path
@@ -8,7 +7,7 @@ import httpx
 
 from origin.contracts.models import ConnectorPolicy, Lead, Source
 
-from ._base import BaseConnector
+from ._base import BaseConnector, read_key
 from ._http import download, public_address
 
 _VIDEO = {".mp4", ".m4v", ".webm", ".mov", ".ogv", ".mkv", ".avi", ".mpeg", ".mpg"}
@@ -145,9 +144,7 @@ class YouTubeConnector(BaseConnector):
 
     def __init__(self, api_key: str | None = None):
         super().__init__()
-        self._key = api_key or os.environ.get("YOUTUBE_API_KEY")
-        if not self._key:
-            raise ValueError("Missing YouTube API key")
+        self._key = read_key(api_key, "YOUTUBE_API_KEY", "YouTube")
 
     def _search(self, lead: Lead) -> list[Source]:
         data = self._json(

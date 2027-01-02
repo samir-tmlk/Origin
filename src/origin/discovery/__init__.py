@@ -7,8 +7,11 @@ from ._connectors import (
     WikimediaCommonsConnector,
     YouTubeConnector,
 )
+from ._social import CloudVisionFrameConnector, FilmotConnector
 
 __all__ = [
+    "CloudVisionFrameConnector",
+    "FilmotConnector",
     "InternetArchiveConnector",
     "LocalCorpusConnector",
     "UserURLConnector",
