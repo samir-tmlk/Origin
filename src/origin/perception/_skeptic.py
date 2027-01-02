@@ -52,7 +52,7 @@ def lowered(current: Status, verdict: str, proposed: Status) -> Status:
     allowed = _LOWER[current]
     if verdict == "upheld" or not allowed:
         return current
-    if proposed in allowed:
+    if proposed in allowed and not (verdict == "rejected" and proposed == Status.PARTIAL):
         return proposed
     if verdict == "rejected":
         return Status.INSUFFICIENT

@@ -68,7 +68,9 @@ class GeminiRole:
                 self._client = genai.Client(
                     api_key=os.environ.get("GEMINI_API_KEY") or None,
                     vertexai=False,
-                    http_options=types.HttpOptions(timeout=TIMEOUT_MS),
+                    http_options=types.HttpOptions(
+                        timeout=TIMEOUT_MS, retry_options=types.HttpRetryOptions(attempts=1)
+                    ),
                 )
             except Exception as exc:
                 raise PerceptionError(f"cannot create the Gemini client: {exc}") from exc
