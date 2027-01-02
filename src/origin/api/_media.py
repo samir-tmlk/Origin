@@ -10,7 +10,7 @@ import re
 import stat
 from collections.abc import Iterator, Mapping
 from pathlib import Path
-from typing import BinaryIO, NamedTuple
+from typing import BinaryIO, NamedTuple, Protocol
 
 from fastapi import HTTPException
 from fastapi.responses import StreamingResponse
@@ -23,6 +23,12 @@ _RANGE = re.compile(r"bytes=(\d{0,18})-(\d{0,18})", re.ASCII)
 _CHUNK = 64 * 1024
 _FOLDER = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW
 _FILE = os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK  # without O_NONBLOCK, a named pipe would hang
+
+
+class Files(Protocol):
+    """Source files kept outside the media directory, by source id."""
+
+    def files(self) -> Mapping[str, Path]: ...
 
 
 class OpenFile(NamedTuple):
@@ -106,12 +112,29 @@ def _submission_file(submission: MediaAsset, data_dir: Path, media_dir: Path) ->
     return None
 
 
+def _corpus_file(report: Report, asset_id: str, corpus: Files) -> OpenFile | None:
+    """The corpus file of a source, if it still holds the bytes that were searched. The operator fills
+    that folder and may use links in it, so content decides what is served, not a name."""
+    try:
+        files = corpus.files()
+        names = [s.id for s in report.sources if s.asset_id == asset_id and s.id in files]
+        path = files[names[0]].resolve(strict=True)
+    except (IndexError, OSError, RuntimeError, ValueError):
+        return None
+    file = _open(path.parent, path.name)
+    if file is None or f"asset-{(_sha256(file) or '')[:16]}" == asset_id:
+        return file
+    file.handle.close()
+    return None
+
+
 def locate(
     report: Report,
     asset_id: str,
     policies: Mapping[str, ConnectorPolicy],
     data_dir: Path,
     media_dir: Path,
+    corpus: Files | None = None,
 ) -> OpenFile:
     """The open file behind an asset of this investigation. 404 if unknown, 403 if policy forbids it."""
     submission = report.investigation.submission
@@ -129,6 +152,8 @@ def locate(
         file = _submission_file(submission, data_dir, media_dir)
     elif _ASSET_ID.fullmatch(asset_id):
         file = _own_file(media_dir, asset_id)
+        if file is None and corpus is not None:
+            file = _corpus_file(report, asset_id, corpus)
     if file is None:
         raise HTTPException(404, "media is not available")
     return file
@@ -141,6 +166,8 @@ def _content_type(handle: BinaryIO) -> str:
         return "video/mp4"
     if head[:4] == b"\x1a\x45\xdf\xa3":
         return "video/webm"
+    if head[:4] == b"OggS":
+        return "video/ogg"
     return "application/octet-stream"
 
 
