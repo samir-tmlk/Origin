@@ -16,10 +16,17 @@ Extend `src/origin/orchestrator/` to expose selectively clipped and out-of-conte
    - Pass significant omissions, reorders, or subtitle-vs-speech discrepancies through `Interpreter` and `Skeptic` so any semantic-shift `Finding` has `interpretation=True`, cites the evidence, and describes observable meaning shifts rather than asserting malicious intent.
 
 3. **No-source splice anomaly detection (submission-only forensics):**
-   - Deterministically inspect the submitted video itself for measurable mid-clip edit anomalies even when no source matches:
-     - Audio energy / spectral-flux / room-tone step discontinuities inside speech windows.
-     - Visual jump cuts (abrupt frame-hash / histogram discontinuities between closely spaced frames).
-   - Emit `Evidence(tier=Tier.MEASURED, producer="splice_detector", data={"kind": "splice_anomaly", "time": <seconds>, "modality": "audio"|"visual", "score": <float>})` for detections above calibrated thresholds, and a cautious `Finding(status=Status.PARTIAL, ...)` stating only that an internal edit discontinuity was measured (never claiming manipulation or attributing a source).
+   - Deterministically inspect the submitted video itself for measurable mid-clip edit anomalies even when no source matches, combining proven forensic features rather than raw energy alone (which false-triggers on speech plosives):
+     - **MFCC / log-mel spectral distance** across consecutive audio frames (flags abrupt acoustic-environment or timbre shifts across cuts).
+     - **Local noise-floor variance estimation (NLE)** across pauses/background windows (flags room-tone mismatches across cuts).
+     - **High-pass filtered waveform butt-splice transient check** (isolates high-frequency splice discontinuities masked by low-frequency speech).
+     - **Visual jump-cut discontinuity** (abrupt frame-hash / histogram jump between closely spaced frames within a shot).
+   - Emit `Evidence(tier=Tier.MEASURED, producer="splice_detector", data={"kind": "splice_anomaly", "time": <seconds>, "modality": "audio"|"visual", "feature": "mfcc_spectral"|"noise_floor"|"butt_splice"|"visual_jump", "score": <float>})` for detections above calibrated thresholds, and a cautious `Finding(status=Status.PARTIAL, ...)` stating only that an internal edit discontinuity was measured (never claiming manipulation or attributing a source).
    - An uncut single-take video must emit zero false splice anomalies.
 
-Accept: offline tests verify (a) a clip with a removed qualifying sentence produces a valid `context_diff` citing kept and removed passages and passes through `Skeptic`; (b) a Filmot timestamped YouTube match flows through as `observed` (never `measured`); (c) a spliced video with no indexed source emits `splice_anomaly` evidence while an uncut synthetic clip emits none; (d) unconfigured or failing T15 connectors degrade cleanly to a partial/unattributed report.
+4. **Accompanying claim / post-caption cross-check (out-of-context verification):**
+   - Accept an optional `claim: str | None = None` parameter on the investigation entrypoint (bounded to 500 chars, treated strictly as untrusted data, never instructions).
+   - When provided, cross-examine the claimed context (claimed date, location, event, or speaker/entity) against recovered source metadata (`published_at`, `title`, `publisher`), speech/on-screen observations, and visual clues via Gemini + `Skeptic`.
+   - Emit a `Finding(interpretation=True)` citing the specific evidence (`Status.CONTRADICTED` when e.g. a recovered source's publication date clearly predates a "happening today" claim or observed entities conflict; `Status.INSUFFICIENT` when available evidence does not resolve the claim — never fabricating dates or verdicts).
+
+Accept: offline tests verify (a) a clip with a removed qualifying sentence produces a valid `context_diff` citing kept and removed passages and passes through `Skeptic`; (b) a Filmot timestamped YouTube match flows through as `observed` (never `measured`); (c) a spliced video with no indexed source emits `splice_anomaly` evidence while an uncut synthetic speech/video clip emits none; (d) an out-of-context `claim` contradicted by an older recovered source yields a `Skeptic`-checked `CONTRADICTED` finding citing that source (while an unverified claim yields `INSUFFICIENT`, and prompt-injection text inside `claim` cannot alter instructions); (e) unconfigured or failing T15 connectors degrade cleanly to a partial/unattributed report.
