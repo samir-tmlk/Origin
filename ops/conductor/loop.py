@@ -380,8 +380,9 @@ class Conductor:
                 self.commit(cwd, f"{task_id}: work in progress ({name})")
                 tests = [d for d in disputes if str(d.get("id", "")).startswith("test:")]
                 if tests and self.arbitrate(task, cwd, brief, name, tests, []):
-                    gates.git(cwd, "rm", "-rqf", test_dir)
-                    self.commit(cwd, f"{task_id}: drop acceptance tests overturned by arbiter")
+                    if gates.git(cwd, "ls-files", test_dir).strip():
+                        gates.git(cwd, "rm", "-rqf", test_dir)
+                        self.commit(cwd, f"{task_id}: drop acceptance tests overturned by arbiter")
                     self.log(task_id, "tests_overturned")
                 state["feedback"] = f"Checks failed:\n{failure}"
                 self.log(task_id, "checks_failed", why=failure[-300:])
