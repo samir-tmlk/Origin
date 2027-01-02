@@ -12,6 +12,8 @@ from pathlib import Path
 
 from origin.contracts import Source, ports
 
+from .budget import BudgetSpent, Meter
+
 logger = logging.getLogger(__name__)
 
 
@@ -25,13 +27,16 @@ def _present(folder: Path) -> set[int] | None:
 
 
 class Downloads:
-    def __init__(self) -> None:
+    def __init__(self, meter: Meter) -> None:
+        self._meter = meter
         self._ours: list[tuple[Path, int]] = []
 
     def fetch(self, connector: ports.Connector, source: Source) -> tuple[Path, int] | None:
         """The file and its size. Raises if the connector does, or if it returns something other than a file."""
         folder = Path(tempfile.gettempdir()).resolve()
         before = _present(folder)
+        if reason := self._meter.out_of_time():
+            raise BudgetSpent(reason)
         path = connector.fetch(source)
         if path is None:
             return None

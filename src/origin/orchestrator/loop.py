@@ -115,11 +115,13 @@ class Search:
         self._rounds = self._empty_rounds = 0
         self._failures: Counter[int] = Counter()  # in a row, by connector
         self._ids: set[str] = set()
-        self._known: set[tuple[int | None, str]] = set()  # candidates met before; see `_keys`
+        self._attempted_ids: set[tuple[int, str]] = set()
+        self._attempted_urls: set[tuple[int, str]] = set()
+        self._compared_urls: set[str] = set()
         self._candidates: Counter[str] = Counter()  # examined, by connector name
         self._compared = 0  # sources other than the local corpus whose media was measured
         self._local = 0
-        self._downloads = Downloads()
+        self._downloads = Downloads(meter)
 
     def _register(self, connector: ports.Connector) -> None:
         """Without a policy nothing says what may be done with a connector's results, so it is not used."""
@@ -383,6 +385,8 @@ class Search:
         lead, policy = self._leads[task.lead], self._policies[task.connector]
         connector, name = self._connectors[task.connector], policy.connector
         self._record.stage(stage="searching", connector=name, lead_id=lead.id)
+        if self._meter.out_of_time():
+            return []
         self._meter.searches[name] += 1
         try:
             hits = list(connector.search(lead.model_copy()))
@@ -395,6 +399,16 @@ class Search:
         for hit in hits:
             if self._pointless_now():
                 break
+            try:
+                # Source instances are mutable. Revalidate their fields before using IDs or URLs as keys.
+                if not isinstance(hit, Source):
+                    raise TypeError
+                hit = Source.model_validate(vars(hit), strict=True)
+                if not hit.id.strip():
+                    raise ValueError
+            except (TypeError, ValueError):
+                self._record.failure(name, "searching: invalid source returned by connector")
+                continue
             if (source := self._admit(hit, task.connector)) is None:
                 continue
             if examined == CANDIDATES_PER_SEARCH:
@@ -402,7 +416,9 @@ class Search:
                 break
             examined += 1
             self._candidates[name] += 1
-            self._known |= self._keys(hit, task.connector)
+            self._attempted_ids.add((task.connector, hit.id))
+            if hit.url:
+                self._attempted_urls.add((task.connector, hit.url))
             self._ids.add(source.id)
             self._record.source(source, policy.may_persist)
             self._record.add("evidence", self._reported(source, policy, lead))
@@ -412,19 +428,15 @@ class Search:
                 confirmed.append(source)
         return confirmed
 
-    def _keys(self, hit: Source, connector: int) -> set[tuple[int | None, str]]:
-        """Two results that share one of these are the same candidate.
-
-        An ID means nothing outside the connector that gave it. A URL means the same everywhere.
-        """
-        return {(connector, hit.id)} | ({(None, hit.url)} if hit.url else set())
-
     def _admit(self, hit: Source, connector: int) -> Source | None:
         """The candidate under a name of its own, or None if it was met before.
 
         A connector can neither take the ID of another source nor claim that we hold the media.
         """
-        if self._keys(hit, connector) & self._known:
+        # Another connector may still supply media if this one failed or only listed metadata.
+        if (connector, hit.id) in self._attempted_ids:
+            return None
+        if hit.url and (hit.url in self._compared_urls or (connector, hit.url) in self._attempted_urls):
             return None
         name = self._policies[connector].connector
         taken = hit.id in self._ids
@@ -464,13 +476,16 @@ class Search:
         self, source: Source, hit: Source, connector: ports.Connector, policy: ConnectorPolicy
     ) -> bool:
         """Fetch a candidate and compare it with the submission. Says whether it matches."""
-        if reason := self._meter.downloads():
+        if reason := self._meter.wall() or self._meter.downloads():
             self._meter.refuse(reason)
             self.notes.append(f"{source.id} was found but not fetched: {reason}")
             return False
         wanted = hit.model_copy(update={"connector": source.connector, "asset_id": None})
         try:
             fetched = self._downloads.fetch(connector, wanted)
+        except BudgetSpent as reason:
+            self.notes.append(f"{source.id} was found but not fetched: {reason}")
+            return False
         except Exception as error:  # noqa: BLE001 - as above
             self._meter.download_failed()
             self._record.failure(policy.connector, f"fetching {source.id}: {failure_reason(error)}")
@@ -497,8 +512,11 @@ class Search:
             return False
         if source.id in self._bench.unfinished:
             self.notes.append(f"{source.id} was not completely compared: {self._meter.wall()}")
-        elif held is None:
-            self._compared += 1
+        else:
+            if source.url:
+                self._compared_urls.add(source.url)
+            if held is None:
+                self._compared += 1
         self._record.source(source, policy.may_persist)
         if matches or evidence:
             self._accept(matches, evidence)

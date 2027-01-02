@@ -245,6 +245,35 @@ def test_a_file_that_cannot_be_removed_does_not_cost_the_report(sources, montage
     assert names(report) == {"one", "download"} and report.investigation.state == "complete"
 
 
+def test_malformed_results_leave_a_partial_report_and_valid_hits_still_run(sources, montage):
+    invalid = listed("bad").model_copy(update={"id": []})
+    broken = Archive(lambda _: [None, invalid, listed("other")], name="broken")
+    working = Archive(lambda _: [listed("found")], {"found": sources["two"]})
+    report = investigate(
+        montage, {"one": sources["one"]}, connectors=[broken, working], perceiver=Viewer(lead("anything"))
+    )
+    assert report.investigation.state == "partial"
+    assert any("broken" in note and "invalid" in note for note in report.unresolved)
+    assert [source.id for source in broken.fetched] == ["other"]
+    assert names(report) == {"one", "found"}
+
+
+def test_another_connector_can_recover_the_same_url_after_fetch_failure(sources, montage):
+    class Broken(Archive):
+        def fetch(self, source):
+            raise OSError("synthetic outage")
+
+    broken = Broken(lambda _: [listed("clip")], name="broken")
+    working = Archive(lambda _: [listed("clip")], {"clip": sources["two"]})
+    report = investigate(
+        montage, {"one": sources["one"]}, connectors=[broken, working], perceiver=Viewer(lead("anything"))
+    )
+    assert report.investigation.state == "partial"
+    assert [source.id for source in working.fetched] == ["clip"]
+    recovered = next(s for s in report.sources if s.connector == "archive")
+    assert recovered.id != "clip" and names(report) == {"one", recovered.id}
+
+
 def test_a_folder_instead_of_a_file_is_a_failed_fetch(sources, montage, temporary):
     def fetch(source):
         folder = temporary / "folder"
@@ -477,6 +506,39 @@ def test_only_the_first_results_of_a_search_are_examined():
     loop, _, _ = search([Archive(lambda _: hits)], Viewer(lead("anything")))
     assert any("gave more results" in note for note in loop.unresolved())
     assert loop.scope()[1] == f"archive (searches: 1, candidates examined: {CANDIDATES_PER_SEARCH})"
+
+
+def test_no_fetch_when_recording_the_candidate_spends_the_remaining_time():
+    now = [0.0]
+
+    class SlowLedger:
+        def append(self, investigation_id, kind, payload):
+            if kind == "evidence" and payload["tier"] == "reported":
+                now[0] = 5.0
+
+    run = Investigation(id="inv", submission=SUBMISSION, state="running", created_at=datetime.now(UTC))
+    record = Record(run, SlowLedger())
+    meter = Meter(Budget(wall_seconds=5), lambda: now[0])
+    archive = Archive(lambda _: [listed("clip")])
+    loop = Search(EmptyBench(), record, meter, [archive], MeteredPerceiver(Viewer(lead("a")), meter))
+    assert loop.run({}) == "Wall time budget (5 s) spent"
+    assert not archive.fetched and not record.failed
+    assert meter.downloaded == 0
+    assert any("clip was found but not fetched: Wall time" in note for note in loop.unresolved())
+
+
+def test_no_fetch_when_preparing_the_download_spends_the_remaining_time(monkeypatch):
+    now = [0.0]
+
+    def slow_scan(folder):
+        now[0] = 5.0
+        return set()
+
+    monkeypatch.setattr("origin.orchestrator.downloads._present", slow_scan)
+    archive = Archive(lambda _: [listed("clip")])
+    _, record, reason = search([archive], Viewer(lead("a")), clock=lambda: now[0], wall_seconds=5)
+    assert reason == "Wall time budget (5 s) spent"
+    assert not archive.fetched and not record.failed
 
 
 def test_nothing_is_measured_after_a_download_that_took_all_the_time():
