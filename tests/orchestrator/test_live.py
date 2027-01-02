@@ -10,13 +10,14 @@ from pathlib import Path
 import pytest
 
 from origin.contracts import EditKind
-from origin.orchestrator import decompile, gemini_roles
+from origin.orchestrator import decompile
 
 from .conftest import ffmpeg, through_ledger
 
 LINES = ("We support building the bridge.", "But only if it passes inspection.", "Thank you all for coming.")
 EACH = 10 / 3  # seconds for each line in a ten second clip
 ENV_EXAMPLE = Path(__file__).resolve().parents[2] / ".env.example"
+KEY = os.environ.get("GEMINI_API_KEY", "").strip()  # read before `no_key` removes it
 
 
 def speak(text, out):
@@ -65,8 +66,9 @@ def test_the_missing_part_is_measured(sources, tmp_path):
     removed_from(decompile(shortened, {"whole": whole}))
 
 
-@pytest.mark.skipif(not os.environ.get("GEMINI_API_KEY", "").strip(), reason="GEMINI_API_KEY is not set")
+@pytest.mark.skipif(not KEY, reason="GEMINI_API_KEY is not set")
 def test_live_gemini_explains_the_missing_line(sources, tmp_path, monkeypatch):
+    monkeypatch.setenv("GEMINI_API_KEY", KEY)
     for line in ENV_EXAMPLE.read_text().splitlines():
         if line.startswith(("ORIGIN_MODEL_PERCEPTION=", "ORIGIN_MODEL_REASONING=")):
             monkeypatch.setenv(*line.split("=", 1))
@@ -74,7 +76,7 @@ def test_live_gemini_explains_the_missing_line(sources, tmp_path, monkeypatch):
     for line, out in zip(LINES, spoken, strict=True):
         speak(line, out)
     whole, shortened = clips(sources["one"], spoken, tmp_path)
-    report = decompile(shortened, {"whole": whole}, **gemini_roles())
+    report = decompile(shortened, {"whole": whole})
     removed = removed_from(report)
     if unavailable := [note for note in report.unresolved if re.search(r"call failed: (429|503)\b", note)]:
         pytest.skip(f"Gemini is unavailable: {unavailable[0]}")

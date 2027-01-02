@@ -7,7 +7,7 @@ import subprocess
 import sys
 from pathlib import Path
 
-from . import decompile, gemini_roles
+from . import decompile
 
 VIDEO_SUFFIXES = {
     ".avi",
@@ -52,7 +52,7 @@ def main() -> int:
     args = parser.parse_args()
     folder = Path(os.environ.get("ORIGIN_DATA_DIR") or "data") / "corpus"
     try:
-        report = decompile(args.montage, local_sources(folder), **gemini_roles())
+        report = decompile(args.montage, local_sources(folder))
     except (OSError, ValueError, RuntimeError, subprocess.SubprocessError, sqlite3.Error) as error:
         print(f"decompile failed: {error}", file=sys.stderr)
         return 1

@@ -23,7 +23,7 @@ from origin.contracts import (
     Tier,
     Timeline,
 )
-from origin.orchestrator import decompile, gemini_roles
+from origin.orchestrator import decompile
 from origin.orchestrator.decode import cut
 from origin.orchestrator.interpret import MAX_EDITS, Roles, _differing_subtitles, interpret
 
@@ -252,8 +252,9 @@ def joined(path, first, second, out):
     return out
 
 
-def test_measuring_calls_no_model_even_with_a_key(sources, tmp_path, gemini):
-    """The benchmark decompiles each montage twice. That must not depend on, or spend, a model quota."""
+def test_without_a_key_it_only_measures(sources, tmp_path, gemini, monkeypatch):
+    """As a benchmark run must, so that it neither depends on a model quota nor spends it."""
+    monkeypatch.setenv("GEMINI_API_KEY", " ")
     report = decompile(joined(sources["one"], (1, 4), (7, 10), tmp_path / "query.mp4"), sources)
     assert not gemini
     assert report.investigation.state == "complete" and not report.findings
@@ -265,24 +266,19 @@ def test_roles_are_given_together(sources):
         decompile(sources["one"], {}, perceiver=Models())
 
 
-def test_without_a_key_there_are_no_gemini_roles(monkeypatch):
-    monkeypatch.setenv("GEMINI_API_KEY", " ")
-    assert gemini_roles() == {}
-
-
 def test_a_failing_model_leaves_the_measured_report(sources, tmp_path, gemini, monkeypatch):
     monkeypatch.delenv("ORIGIN_MODEL_PERCEPTION")
     query = joined(sources["one"], (1, 4), (7, 10), tmp_path / "query.mp4")
-    report = decompile(query, sources, **gemini_roles())
+    report = decompile(query, sources)
     assert report.investigation.state == "partial" and not report.findings
     assert [e.kind for e in report.timeline.edits] == [EditKind.REMOVED]
     assert "was not interpreted" in report.unresolved[0] and "ORIGIN_MODEL_PERCEPTION" in report.unresolved[0]
     through_ledger(report)
 
 
-def test_the_gemini_roles_are_wired_to_the_measured_edit(sources, tmp_path, gemini):
+def test_with_a_key_gemini_interprets_the_measured_edit(sources, tmp_path, gemini):
     query = joined(sources["one"], (1, 4), (7, 10), tmp_path / "query.mp4")
-    report = decompile(query, sources, **gemini_roles())
+    report = decompile(query, sources)
 
     (removed,) = [e for e in report.timeline.edits if e.kind is EditKind.REMOVED]
     (finding,) = report.findings

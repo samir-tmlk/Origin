@@ -46,6 +46,12 @@ def source(folder, name, seed):
     return path
 
 
+@pytest.fixture(autouse=True)
+def no_key(monkeypatch):
+    """With a key, `decompile` asks Gemini. Only a test that sets one itself may do that."""
+    monkeypatch.delenv("GEMINI_API_KEY", raising=False)
+
+
 @pytest.fixture(scope="session")
 def sources(tmp_path_factory):
     folder = tmp_path_factory.mktemp("orchestrator")
