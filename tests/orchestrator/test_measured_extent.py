@@ -48,6 +48,37 @@ def test_insert_under_continuous_sound_is_not_attributed(sources, tmp_path, star
     through_ledger(report)
 
 
+@pytest.mark.parametrize("sound", [True, False])
+@pytest.mark.parametrize("end", [3.25, 3.5, 3.75])
+def test_insert_in_a_whole_picture_match_is_cut_out(sources, tmp_path, end, sound):
+    """Uncropped, so the frame hashes match on both sides and bridge the insert."""
+    graph = (
+        "[0:v]trim=1:9,setpts=PTS-STARTPTS[a];[1:v]trim=1:9,setpts=PTS-STARTPTS[b];"
+        f"[a][b]overlay=enable='gte(t,3)*lt(t,{end})'[v]"
+    )
+    audio = ["-map", "2:a"] if sound else []
+    query = tmp_path / "query.mp4"
+    ffmpeg(
+        "-i", sources["one"], "-i", sources["two"], "-ss", 1, "-i", sources["one"],
+        "-filter_complex", graph, "-map", "[v]", *audio, "-t", 8, query,
+    )  # fmt: skip
+    report = decompile(query, {"one": sources["one"]})
+    shown = [b for b in report.timeline.blocks if b.source_id]
+    assert [b.source_id for b in shown] == ["one", "one"]
+    assert seconds(shown, 3, end) <= 0.1
+    assert seconds(shown, 0, 3) >= 3 - STEP
+    assert seconds(shown, end, 8) >= 8 - end - STEP
+    pictures = [m for m in report.correspondences if m.modality is Modality.VISUAL]
+    assert len(pictures) == 2
+    for match in pictures:
+        assert match.query.end <= 3.1 or match.query.start >= end - 0.1
+        assert match.reference.start == pytest.approx(match.query.start + 1, abs=0.15)
+        proofs = [e for e in report.evidence if e.id in match.evidence_ids]
+        assert any("other_picture_at_query_seconds" in e.data for e in proofs)
+    assert not report.timeline.edits
+    through_ledger(report)
+
+
 def test_insert_is_attributed_to_its_own_source(sources, tmp_path):
     report = decompile(interrupted(sources, tmp_path / "query.mp4", 3, 5), sources)
     for block in report.timeline.blocks:

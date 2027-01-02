@@ -2,6 +2,7 @@
 
 import hashlib
 import json
+from collections.abc import Callable
 from datetime import UTC, datetime
 from functools import lru_cache
 from itertools import groupby
@@ -35,9 +36,11 @@ from origin.contracts import (
 from origin.fingerprint import Fingerprinter, Index
 from origin.media import Media
 
-from .decode import Stills, read_sound, read_stills
-from .framing import Framing, measure
+from .decode import FPS, Stills, read_sound, read_stills
+from .framing import Framing, Part, clock, measure, parts
 from .sound import Reach, Spectrum, reach
+
+SAME_PICTURE_BITS = 48  # of 256; frame hashes this close show the same picture, unrelated ones differ in about 128
 
 _media: ports.Media = Media()
 _printer: ports.Fingerprinter = Fingerprinter()
@@ -137,6 +140,7 @@ def _framing_evidence(
         "informative_samples": framing.informative,
         "mean_correlation": round(framing.correlation, 4),
         "mean_correlation_nearby": round(framing.correlation_nearby, 4),
+        "mean_correlation_half_a_second_away": round(framing.correlation_beside, 4),
     }
     return Evidence(
         id=_content_id("ev", source.id, data),
@@ -215,34 +219,118 @@ def _heard_out(
     return out, evidence
 
 
+def _recognised(
+    lead: Correspondence, query: list[Fingerprint], reference: list[Fingerprint]
+) -> Callable[[float], bool]:
+    """Tells whether the frame hashes of both files agree at a submission time, by the clock of `lead`."""
+
+    def hashes(prints: list[Fingerprint], mirrored: bool) -> tuple[np.ndarray, list[int]]:
+        found = [f for f in prints if f.modality is Modality.VISUAL and f.mirrored == mirrored]
+        return np.array([t for f in found for t in f.times]), [int(h, 16) for f in found for h in f.hashes]
+
+    times, ours = hashes(query, lead.mirrored)
+    reference_times, theirs = hashes(reference, False)
+    at = clock(lead)
+
+    def agree(t: float) -> bool:
+        if not len(times):
+            return False
+        i = int(np.abs(times - t).argmin())
+        if abs(times[i] - t) > 1 / FPS:
+            return False
+        near = np.flatnonzero(np.abs(reference_times - at(times[i])) <= 1.5 / FPS)
+        return any((ours[i] ^ theirs[k]).bit_count() < SAME_PICTURE_BITS for k in near)
+
+    return agree
+
+
+def _narrowed(
+    match: Correspondence, part: Part, foreign: list[float], source: Source, submission: MediaAsset
+) -> tuple[Correspondence, Evidence]:
+    """One part of an interrupted picture match, citing the match and the comparison that interrupted it."""
+    match_id = _content_id("corr", match.id, part.start, part.end)
+    place = _source_interval(part.start, part.end, match)
+    data = {
+        "query_asset_id": submission.id,
+        "reference_asset_id": source.asset_id,
+        "from_correspondences": [match_id],
+        "query_seconds": [round(part.start, 4), round(part.end, 4)],
+        "reference_seconds": [round(place.start, 4), round(place.end, 4)],
+        "query_seconds_from_hashes": [round(match.query.start, 4), round(match.query.end, 4)],
+        "matched_samples": part.stills,
+        "other_picture_at_query_seconds": [round(t, 4) for t in foreign],
+    }
+    proof = Evidence(
+        id=_content_id("ev", source.id, data),
+        tier=Tier.MEASURED,
+        producer="orchestrator",
+        summary=(
+            f"picture {part.start:.2f}-{part.end:.2f}s shows {source.id}; elsewhere in the match at "
+            f"{match.query.start:.2f}-{match.query.end:.2f}s, {len(foreign)} samples show something else"
+        ),
+        data=data,
+        created_at=datetime.now(UTC),
+    )
+    changes = {
+        "id": match_id,
+        "query": Interval(start=part.start, end=part.end),
+        "reference": place,
+        "evidence_ids": [*match.evidence_ids, proof.id],
+    }
+    return match.model_copy(update=changes), proof
+
+
 def _reframed(
-    submission: MediaAsset, indexed: dict[str, _Indexed], catalog: list[Source], matches: list[Correspondence]
+    submission: MediaAsset,
+    query: list[Fingerprint],
+    prints: dict[str, list[Fingerprint]],
+    indexed: dict[str, _Indexed],
+    catalog: list[Source],
+    matches: list[Correspondence],
 ) -> tuple[list[Correspondence], list[Evidence], dict[str, list[_Framed]]]:
-    """Compare pictures locally wherever a match names a source and a time.
+    """Compare pictures locally wherever a match names a source and a time. Returns the matches that hold.
 
-    Sound without a matching picture is only a lead: the picture is attributed if its own pixels
-    agree, never because of the sound, and only for as long as they do. Pictures that did match are
-    measured to tell whether they are cropped.
+    A picture match is split wherever it bridges something else, and what is left is measured to tell
+    whether it is cropped. Sound without a matching picture is only a lead: the picture is attributed if
+    its own pixels agree, never because of the sound, and only for as long as they do.
     """
-    seen = [m for m in matches if m.modality is Modality.VISUAL]
-    leads = list(seen)
-    for match in matches:
-        length = match.query.end - match.query.start
-        covered = sum(_overlap(match.query, other.query) for other in seen)
-        if match.modality is Modality.AUDIO and covered < 0.8 * length:
-            leads.append(match)
-    if not leads:
+    if not matches:
         return [], [], {}
-
     stills = _submission_stills(submission)
     cuts = [shot.interval.start for shot in _media.shots(submission)][1:]
     sources = {source.id: source for source in catalog}
-    added, evidence, framed = [], [], {}
-    for lead in leads:
+
+    def pictures(source_id: str) -> Stills:
         try:
-            reference = _reference_stills(indexed[lead.source_id])
+            return _reference_stills(indexed[source_id])
         except (OSError, ValueError, RuntimeError) as error:
-            raise ValueError(f"source {lead.source_id!r}: {error}") from error
+            raise ValueError(f"source {source_id!r}: {error}") from error
+
+    seen = [m for m in matches if m.modality is Modality.VISUAL]
+    heard = [m for m in matches if m.modality is Modality.AUDIO]
+    leads, evidence = [], []
+    for match in seen:
+        recognised = _recognised(match, query, prints[match.source_id])
+        kept, foreign = parts(
+            match, stills, pictures(match.source_id), cuts, submission.duration, recognised
+        )
+        if not foreign:
+            leads.append(match)
+            continue
+        for part in kept:
+            narrowed, proof = _narrowed(match, part, foreign, sources[match.source_id], submission)
+            leads.append(narrowed)
+            evidence.append(proof)
+    standing = [*heard, *leads]
+
+    for match in heard:
+        covered = sum(_overlap(match.query, other.query) for other in seen)
+        if covered < 0.8 * (match.query.end - match.query.start):
+            leads.append(match)
+
+    added, framed = [], {}
+    for lead in leads:
+        reference = pictures(lead.source_id)
         aligned = list(lead.evidence_ids)
         for framing in measure(lead, stills, reference, cuts, submission.duration):
             if lead.modality is Modality.VISUAL:
@@ -271,7 +359,7 @@ def _reframed(
                     evidence_ids=[proof.id],
                 )
             )
-    return added, evidence, framed
+    return standing + added, evidence, framed
 
 
 def _crops(
@@ -319,9 +407,12 @@ def _without_sound_tails(blocks: list[Block]) -> list[Block]:
 
 def _search(
     query: list[Fingerprint], sources: dict[str, Path], index: ports.Index, aligner: ports.Aligner
-) -> tuple[dict[str, _Indexed], list[Source], list[Correspondence], list[Evidence]]:
-    """Index every source, then align the submission with each candidate."""
+) -> tuple[
+    dict[str, _Indexed], dict[str, list[Fingerprint]], list[Source], list[Correspondence], list[Evidence]
+]:
+    """Index every source, then align the submission with each candidate. Keeps the prints of those that match."""
     indexed = {}
+    matched = {}
     catalog = []
     matches = []
     evidence = []
@@ -344,10 +435,13 @@ def _search(
         )
 
     for source_id in index.candidates(query, limit=len(sources)):
-        aligned, proofs = aligner.align(query, source_id, index.get(source_id))
+        prints = index.get(source_id)
+        aligned, proofs = aligner.align(query, source_id, prints)
+        if aligned:
+            matched[source_id] = prints
         matches.extend(aligned)
         evidence.extend(proofs)
-    return indexed, catalog, matches, evidence
+    return indexed, matched, catalog, matches, evidence
 
 
 def decompile(montage: Path, sources: dict[str, Path]) -> Report:
@@ -369,11 +463,10 @@ def decompile(montage: Path, sources: dict[str, Path]) -> Report:
         )
         with TemporaryDirectory(prefix="origin-index-") as folder:
             index: ports.Index = Index(folder)
-            indexed, catalog, matches, evidence = _search(query, sources, index, aligner)
+            indexed, prints, catalog, matches, evidence = _search(query, sources, index, aligner)
         matches, measured = _heard_out(submission, indexed, catalog, matches)
         evidence.extend(measured)
-        added, measured, framed = _reframed(submission, indexed, catalog, matches)
-        matches.extend(added)
+        matches, measured, framed = _reframed(submission, query, prints, indexed, catalog, matches)
         evidence.extend(measured)
     if _version(montage) != version:
         raise ValueError(f"submission changed while it was being examined: {montage}")

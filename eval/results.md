@@ -19,23 +19,24 @@ searches completed, with no partial reports. Segment F1 was zero for seeds 20004
 
 | Metric | Result |
 | --- | ---: |
-| Mean segment precision | 0.5605 |
+| Mean segment precision | 0.5731 |
 | Mean segment recall | 0.3471 |
-| Mean segment F1 | 0.4164 |
-| Median boundary error | 0.0373 s |
+| Mean segment F1 | 0.4216 |
+| Median boundary error | 0.0150 s |
 | Pooled transformation F1 | 0.5000 |
-| Mean full-index latency | 7.77 s |
+| Mean full-index latency | 7.00 s |
 
-Tests ran during the first part of the run, so latency includes contention. Source recall@5, model
+Nothing else was run beside it. Latency includes reading the sources the first time. Source recall@5, model
 tokens and API calls are not reported by the pipeline. It runs offline and calls no model.
 
 ### Edit detection
 
-The pooled transformation score leaves out removed spans.
+The pooled transformation score leaves out removed spans. Two fewer of those were found than by the version
+before, which made two more such claims. The cause was not checked case by case.
 
 | Edit | Hits | Predicted | Truth | F1 |
 | --- | ---: | ---: | ---: | ---: |
-| removed | 20 | 24 | 51 | 0.5333 |
+| removed | 18 | 22 | 51 | 0.4932 |
 | reordered | 2 | 5 | 9 | 0.2857 |
 | speed_change | 12 | 14 | 33 | 0.5106 |
 | mirrored | 17 | 17 | 40 | 0.5965 |
@@ -68,10 +69,22 @@ registration measures, and is stored as `crop_region` in the evidence. The pictu
 pixels also fit that moment of the source better than the moments around it, and only for as long as they do: a
 still that shows something else ends the claim, even if the sound runs on.
 
+A frozen picture does not count as fitting its moment, however different the footage around it in the source is:
+every still also has to fit better than the source half a second before and after. A second or more of frozen
+picture at either end of a stretch is left out. Between moving stretches it is kept, as both sides place it.
+
+## Inserts inside a picture match
+
+Frame hashes that match on both sides of a short insert used to be joined into one match across it. Now every
+still inside a picture match has to show the source, by its hash or by its registered pixels. Where neither
+agrees, the match is split and the insert is left unattributed.
+
 Known limits:
 
 - It needs the clip's own sound. Crops and bars on silent clips, or with replaced or speed-changed sound, are missed.
-- A still or nearly still picture is left unattributed.
+- A still or nearly still picture that the hashes miss is left unattributed.
+- Where a whole picture is enlarged for less than about a second, that moment is left unattributed, although it is
+  the same source.
 - Pictures are compared four times a second, so an insert shorter than a quarter of a second can go unnoticed.
 - Crops that remove less than 5% of the width or height are not reported.
 - The benchmark has one crop only, the centre 80% of each side. Other sizes, off-centre and mirrored crops are
@@ -89,30 +102,33 @@ of up to 0.25 s is still joined to its neighbour by the aligner, as its sampling
 - A cropped F1 of 0.3889 and a transformation F1 of 0.4947. That detector compared against the centre 80% of each
   source, which is exactly the crop the benchmark generator applies. It said nothing about crops in general.
 - A gate segment F1 of 0.3750. That version stretched sound claims over up to 0.5 s in which no sound had been
-  matched, and could attribute a picture across an unrelated insert. Both are fixed.
+  matched, and could attribute a picture across an unrelated insert.
+- A gate segment F1 of 0.4164 (false attribution also 1 of 39). That version still attributed across an insert of
+  up to about 0.75 s where the picture had matched by its hashes, and could place a frozen picture by its sound alone.
 
 ## Development on the tune split
 
-26 montages from 13 sources, seeds 10000-10025. The first two columns are the earlier version, without and with
-the registration step. The third is the current one, which claims only what it measured. Its thresholds were not
-adjusted after seeing these numbers.
+26 montages from 13 sources, seeds 10000-10025. The first two columns are early versions, without and with the
+registration step. The third claims only what it measured. The last also splits picture matches at inserts and
+discounts frozen pictures. Its two new limits were chosen after looking at this split and at synthetic clips, and were
+not changed after the scores below.
 
-| Metric | Earlier, no registration | Earlier | Current |
-| --- | ---: | ---: | ---: |
-| Mean segment F1 | 0.5543 | 0.6601 | 0.6392 |
-| Mean segment precision | not recorded | 0.7839 | 0.7210 |
-| Mean segment recall | not recorded | 0.6086 | 0.6137 |
-| Pooled transformation F1 | 0.6147 | 0.7200 | 0.7149 |
-| False attribution rate | 2.04% (1/49) | 2.04% (1/49) | 2.04% (1/49) |
-| Cropped edits: hits / predicted / truth | 0 / 0 / 32 | 13 / 13 / 32 | 12 / 12 / 32 |
-| Cropped segments found | 0 of 32 | 12 of 32 | 11 of 32 |
-| Letterboxed segments found | 0 of 23 | 9 of 23 | 10 of 23 |
-| Overlay segments found | 1 of 28 | 1 of 28 | 1 of 28 |
+| Metric | No registration | Registration | Measured extent | Current |
+| --- | ---: | ---: | ---: | ---: |
+| Mean segment F1 | 0.5543 | 0.6601 | 0.6392 | 0.6443 |
+| Mean segment precision | not recorded | 0.7839 | 0.7210 | 0.7342 |
+| Mean segment recall | not recorded | 0.6086 | 0.6137 | 0.6137 |
+| Pooled transformation F1 | 0.6147 | 0.7200 | 0.7149 | 0.7149 |
+| False attribution rate | 2.04% (1/49) | 2.04% (1/49) | 2.04% (1/49) | 0% (0/49) |
+| Cropped edits: hits / predicted / truth | 0 / 0 / 32 | 13 / 13 / 32 | 12 / 12 / 32 | 12 / 12 / 32 |
+| Cropped segments found | 0 of 32 | 12 of 32 | 11 of 32 | 11 of 32 |
+| Letterboxed segments found | 0 of 23 | 9 of 23 | 10 of 23 | 10 of 23 |
+| Overlay segments found | 1 of 28 | 1 of 28 | 1 of 28 | 1 of 28 |
 
-Precision fell on this split. The likely reason, not checked montage by montage, is that a clip whose sound could not
-be followed to its edge is now split into a part with sound and a part without, and the scorer counts the extra part
-as a wrong segment. The last two columns were run with the same
-montages, seeds and metrics as `eval.score`, spread over several processes.
+Precision fell from the second column to the third. The likely reason, not checked montage by montage, is that a clip
+whose sound could not be followed to its edge is now split into a part with sound and a part without, and the scorer
+counts the extra part as a wrong segment. All columns but the first were run with the same montages, seeds and metrics
+as `eval.score`, spread over several processes.
 
 ## Synthetic acceptance fixtures
 

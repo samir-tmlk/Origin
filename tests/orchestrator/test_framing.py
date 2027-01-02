@@ -84,3 +84,42 @@ def test_still_picture_is_not_placed_by_its_sound(sources, tmp_path):
     report = decompile(edited(still, tmp_path / "query.mp4", filters), {"still": still})
     assert any(m.modality is Modality.AUDIO for m in report.correspondences)
     assert all(block.source_id is None for block in report.timeline.blocks)
+
+
+@pytest.fixture(scope="module")
+def paused(sources, tmp_path_factory):
+    """Six seconds that stand still from 2 to 4, with moving footage before and after and its own sound."""
+    path = tmp_path_factory.mktemp("paused") / "paused.mp4"
+    first, count = 2 * RATE, 2 * RATE
+    graph = (
+        "[0:v]trim=0:2,setpts=PTS-STARTPTS[a];[0:v]trim=4:6,setpts=PTS-STARTPTS[c];"
+        f"[0:v]trim=start_frame={first}:end_frame={first + 1},loop=loop={count - 1}:size=1,setpts=N/{RATE}/TB[b];"
+        f"[a][b][c]concat=n=3:v=1,fps={RATE}[v]"
+    )
+    ffmpeg("-i", sources["one"], "-filter_complex", graph, "-map", "[v]", "-map", "0:a", "-t", 6, path)
+    return path
+
+
+@pytest.mark.parametrize(
+    ("start", "end", "claimed"),
+    [
+        (2, 4, None),  # nothing but the frozen picture
+        (0, 4, (0, 2)),  # it ends frozen
+        (2, 6, (2, 4)),  # it starts frozen
+        (0, 6, (0, 6)),  # placed on both sides of the frozen part
+    ],
+)
+def test_frozen_picture_is_not_placed_by_what_surrounds_it_in_the_source(paused, tmp_path, start, end, claimed):
+    query = tmp_path / "query.mp4"
+    filters = f"crop=iw*0.7:ih*0.7,scale={WIDTH}:{HEIGHT}"
+    ffmpeg("-ss", start, "-i", paused, "-t", end - start, "-vf", filters, query)
+    report = decompile(query, {"paused": paused})
+    assert any(m.modality is Modality.AUDIO for m in report.correspondences)
+    shown = [b for b in report.timeline.blocks if b.source_id]
+    if claimed is None:
+        assert not shown
+        assert not any(m.modality is Modality.VISUAL for m in report.correspondences)
+    else:
+        assert (shown[0].query.start, shown[-1].query.end) == pytest.approx(claimed, abs=0.3)
+        assert sum(b.query.end - b.query.start for b in shown) == pytest.approx(claimed[1] - claimed[0], abs=0.3)
+    through_ledger(report)
