@@ -1,4 +1,4 @@
-"""Print a JSON report for a montage and the local corpus."""
+"""Print a JSON report for a montage and the local corpus, interpreted by Gemini if GEMINI_API_KEY is set."""
 
 import argparse
 import os
@@ -7,7 +7,7 @@ import subprocess
 import sys
 from pathlib import Path
 
-from . import decompile
+from . import decompile, gemini_roles
 
 VIDEO_SUFFIXES = {
     ".avi",
@@ -52,7 +52,7 @@ def main() -> int:
     args = parser.parse_args()
     folder = Path(os.environ.get("ORIGIN_DATA_DIR") or "data") / "corpus"
     try:
-        report = decompile(args.montage, local_sources(folder))
+        report = decompile(args.montage, local_sources(folder), **gemini_roles())
     except (OSError, ValueError, RuntimeError, subprocess.SubprocessError, sqlite3.Error) as error:
         print(f"decompile failed: {error}", file=sys.stderr)
         return 1

@@ -23,7 +23,7 @@ from origin.contracts import (
     Tier,
     Timeline,
 )
-from origin.orchestrator import decompile
+from origin.orchestrator import decompile, gemini_roles
 from origin.orchestrator.decode import cut
 from origin.orchestrator.interpret import MAX_EDITS, Roles, _differing_subtitles, interpret
 
@@ -240,14 +240,49 @@ def gemini(monkeypatch):
     return calls
 
 
-def test_with_a_key_the_gemini_roles_are_wired_to_the_measured_edit(sources, tmp_path, gemini):
-    query = tmp_path / "query.mp4"
+def joined(path, first, second, out):
+    """Two stretches of a clip with what lies between them left out."""
+    (a, b), (c, d) = first, second
     graph = (
-        "[0:v]trim=1:4,setpts=PTS-STARTPTS[a];[0:v]trim=7:10,setpts=PTS-STARTPTS[b];[a][b]concat=n=2:v=1[v];"
-        "[0:a]atrim=1:4,asetpts=PTS-STARTPTS[c];[0:a]atrim=7:10,asetpts=PTS-STARTPTS[d];[c][d]concat=n=2:v=0:a=1[s]"
+        f"[0:v]trim={a}:{b},setpts=PTS-STARTPTS[a];[0:v]trim={c}:{d},setpts=PTS-STARTPTS[b];"
+        f"[0:a]atrim={a}:{b},asetpts=PTS-STARTPTS[c];[0:a]atrim={c}:{d},asetpts=PTS-STARTPTS[d];"
+        "[a][b]concat=n=2:v=1[v];[c][d]concat=n=2:v=0:a=1[s]"
     )
-    ffmpeg("-i", sources["one"], "-filter_complex", graph, "-map", "[v]", "-map", "[s]", query)
-    report = decompile(query, sources)
+    ffmpeg("-i", path, "-filter_complex", graph, "-map", "[v]", "-map", "[s]", out)
+    return out
+
+
+def test_measuring_calls_no_model_even_with_a_key(sources, tmp_path, gemini):
+    """The benchmark decompiles each montage twice. That must not depend on, or spend, a model quota."""
+    report = decompile(joined(sources["one"], (1, 4), (7, 10), tmp_path / "query.mp4"), sources)
+    assert not gemini
+    assert report.investigation.state == "complete" and not report.findings
+    assert any("removed passage" in note and "was not interpreted" in note for note in report.unresolved)
+
+
+def test_roles_are_given_together(sources):
+    with pytest.raises(ValueError, match="interpreter, skeptic"):
+        decompile(sources["one"], {}, perceiver=Models())
+
+
+def test_without_a_key_there_are_no_gemini_roles(monkeypatch):
+    monkeypatch.setenv("GEMINI_API_KEY", " ")
+    assert gemini_roles() == {}
+
+
+def test_a_failing_model_leaves_the_measured_report(sources, tmp_path, gemini, monkeypatch):
+    monkeypatch.delenv("ORIGIN_MODEL_PERCEPTION")
+    query = joined(sources["one"], (1, 4), (7, 10), tmp_path / "query.mp4")
+    report = decompile(query, sources, **gemini_roles())
+    assert report.investigation.state == "partial" and not report.findings
+    assert [e.kind for e in report.timeline.edits] == [EditKind.REMOVED]
+    assert "was not interpreted" in report.unresolved[0] and "ORIGIN_MODEL_PERCEPTION" in report.unresolved[0]
+    through_ledger(report)
+
+
+def test_the_gemini_roles_are_wired_to_the_measured_edit(sources, tmp_path, gemini):
+    query = joined(sources["one"], (1, 4), (7, 10), tmp_path / "query.mp4")
+    report = decompile(query, sources, **gemini_roles())
 
     (removed,) = [e for e in report.timeline.edits if e.kind is EditKind.REMOVED]
     (finding,) = report.findings

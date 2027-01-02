@@ -446,20 +446,28 @@ def _search(
     return indexed, matched, catalog, matches, evidence
 
 
-def _roles(
-    perceiver: ports.Perceiver | None, interpreter: ports.Interpreter | None, skeptic: ports.Skeptic | None
-) -> Roles | None:
-    """The given models, with Gemini in the place of any left out. None if that needs a key we do not have."""
-    if perceiver and interpreter and skeptic:
-        return Roles(perceiver, interpreter, skeptic)
-    if not os.environ.get("GEMINI_API_KEY", "").strip():
-        return None
+def _has_key() -> bool:
+    return bool(os.environ.get("GEMINI_API_KEY", "").strip())
+
+
+def gemini_roles() -> dict[str, object]:
+    """Gemini in every model role, as keyword arguments for `decompile`. Empty without GEMINI_API_KEY."""
+    if not _has_key():
+        return {}
     # Imported here because measuring must work without the Gemini SDK.
     from origin.perception import GeminiInterpreter, GeminiPerceiver, GeminiSkeptic
 
-    return Roles(
-        perceiver or GeminiPerceiver(), interpreter or GeminiInterpreter(), skeptic or GeminiSkeptic()
-    )
+    return {"perceiver": GeminiPerceiver(), "interpreter": GeminiInterpreter(), "skeptic": GeminiSkeptic()}
+
+
+def _roles(**given: object) -> Roles | None:
+    """All three roles, or None if none was given. An explanation needs every one of them."""
+    missing = [name for name, role in given.items() if role is None]
+    if len(missing) == len(given):
+        return None
+    if missing:
+        raise ValueError(f"interpretation also needs: {', '.join(missing)}")
+    return Roles(**given)
 
 
 def _interpreted(
@@ -471,7 +479,8 @@ def _interpreted(
     roles: Roles | None,
 ) -> Interpretation:
     if roles is None:
-        return not_interpreted(timeline, "GEMINI_API_KEY is not set")
+        reason = "no model was asked" if _has_key() else "no model was asked (GEMINI_API_KEY is not set)"
+        return not_interpreted(timeline, reason)
 
     def passage(source_id: str, wanted: Interval, folder: Path) -> tuple[MediaAsset, Interval]:
         source = indexed[source_id]
@@ -495,11 +504,13 @@ def decompile(
     interpreter: ports.Interpreter | None = None,
     skeptic: ports.Skeptic | None = None,
 ) -> Report:
-    """Search only the supplied files, then have the edits that were measured interpreted.
+    """Search only the supplied files, then have the given models interpret the edits that were measured.
 
-    Invalid media aborts the investigation. Models left out are Gemini, if GEMINI_API_KEY is set. Without
-    it, or when a model fails, the measured report is returned and says what was not interpreted.
+    Invalid media aborts the investigation. No model is called unless it is passed in, so a benchmark run
+    only measures; `**gemini_roles()` passes Gemini. Without models, or when one fails, the measured report
+    is returned and says what was not interpreted.
     """
+    roles = _roles(perceiver=perceiver, interpreter=interpreter, skeptic=skeptic)
     started = datetime.now(UTC)
     montage = Path(montage).resolve()
     version = _version(montage)
@@ -531,9 +542,7 @@ def decompile(
     timeline.edits.extend(_crops(timeline, matches, framed))
     timeline.edits.sort(key=lambda edit: edit.query.start)
     evidence.extend(derived)
-    reading = _interpreted(
-        submission, version, indexed, timeline, evidence, _roles(perceiver, interpreter, skeptic)
-    )
+    reading = _interpreted(submission, version, indexed, timeline, evidence, roles)
     return Report(
         investigation=Investigation(
             id=str(uuid4()),
