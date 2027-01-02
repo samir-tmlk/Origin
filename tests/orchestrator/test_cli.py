@@ -51,8 +51,7 @@ def test_cli_reports_component_timeout(monkeypatch, tmp_path, capsys):
     assert "ffmpeg" in captured.err
 
 
-@pytest.mark.parametrize("cropped", [False, True])
-def test_cli_searches_local_corpus(tmp_path, monkeypatch, capsys, cropped):
+def test_cli_searches_local_corpus(tmp_path, monkeypatch, capsys):
     monkeypatch.setenv("ORIGIN_DATA_DIR", str(tmp_path))
     corpus = tmp_path / "corpus"
     corpus.mkdir()
@@ -73,25 +72,12 @@ def test_cli_searches_local_corpus(tmp_path, monkeypatch, capsys, cropped):
         check=True,
     )
     montage = tmp_path / "query.mp4"
-    transform = ["-vf", "crop=iw*0.8:ih*0.8,scale=480:270"] if cropped else []
     subprocess.run(
-        ["ffmpeg", "-v", "error", "-ss", "1", "-i", str(source), "-t", "3", *transform, str(montage)],
-        check=True,
+        ["ffmpeg", "-v", "error", "-ss", "1", "-i", str(source), "-t", "3", str(montage)], check=True
     )
     monkeypatch.setattr(sys, "argv", ["origin.orchestrator", "decompile", str(montage)])
     assert main() == 0
     report = Report.model_validate_json(capsys.readouterr().out)
     assert [s.id for s in report.sources] == ["fixture"]
     assert any(block.source_id == "fixture" for block in report.timeline.blocks)
-    edits = [op for op in report.timeline.edits if op.kind is EditKind.CROPPED]
-    assert bool(edits) == cropped
-    for edit in edits:
-        proofs = [ev for ev in report.evidence if ev.id in edit.evidence_ids]
-        proxy = next(ev for ev in proofs if ev.producer == "orchestrator")
-        assert proxy.data["original_asset_id"] == report.sources[0].asset_id
-        assert proxy.data["alignment_evidence_id"] in edit.evidence_ids
-        assert any(
-            proxy.id in match.evidence_ids and proxy.data["alignment_evidence_id"] in match.evidence_ids
-            for match in report.correspondences
-        )
-        assert any(ev.data.get("reference_asset_id") == proxy.data["proxy_asset_id"] for ev in proofs)
+    assert not any(op.kind is EditKind.CROPPED for op in report.timeline.edits)

@@ -1,81 +1,104 @@
 # T05 offline decompilation
 
-Run from the repository root with the local manifest corpus in `$ORIGIN_DATA_DIR/corpus`.
+Run on 2027-01-02 from the repository root with the manifest corpus in `$ORIGIN_DATA_DIR/corpus`.
 
 ```sh
 .venv/bin/python -m eval.score --split gate --json
 ```
 
-The scorer generated 20 montages from all 10 gate sources using seeds 20000–20019. Each montage ran
-once against the full split and once with a used source withheld. The synthetic acceptance fixtures
-are excluded from these numbers. See [scoring rules](README.md) for tolerances and pooling.
+The scorer generated 20 montages from all 10 gate sources (seeds 20000–20019). Each was searched twice: once
+with every source, once with a used source withheld. See [scoring rules](README.md) for tolerances and pooling.
 
-## Gate results with centre-crop matching
+The gate split is **not untouched material**. Earlier versions of this pipeline were scored on it during
+development, so read these numbers as a development result. The `final` split has not been scored.
 
-The false attribution rate was **2.56% (1/39)**. The false attribution occurred on seed 20018
-with `falcon9-launch-crs-12` withheld. All 40 calls completed, with zero partial reports.
-Seeds 20004, 20006, 20010, 20011 and 20014 scored zero segment F1.
+## Gate results
+
+The false attribution rate was **2.56% (1 of 39)**: seed 20018 with `falcon9-launch-crs-12` withheld. All 40
+searches completed, with no partial reports. Segment F1 was zero for seeds 20004, 20006, 20011 and 20014.
 
 | Metric | Result |
 | --- | ---: |
-| Mean segment precision | 0.4767 |
-| Mean segment recall | 0.2218 |
-| Mean segment F1 | 0.2911 |
-| Median boundary error | 0.1007 s |
-| Pooled transformation F1 | 0.4947 |
-| Mean full-index latency | 6.27 s |
+| Mean segment precision | 0.5135 |
+| Mean segment recall | 0.3081 |
+| Mean segment F1 | 0.3750 |
+| Median boundary error | 0.1000 s |
+| Pooled transformation F1 | 0.5000 |
+| Mean full-index latency | 10.27 s |
 
-Other tests ran concurrently, so latency includes contention. The Report interface leaves
-source recall@5, model tokens and API call counts unmeasured. The pipeline runs offline.
-The scorer called `decompile` from revision `0b33ce4`, including crop provenance on correspondences.
-It reproduced the accuracy scores and treatment counts from `f3f7d45`. The scorer supplies source
-paths directly, so the CLI tests cover corpus discovery and error handling separately.
+Tests ran at the same time, so latency includes contention. Source recall@5, model tokens and API calls are
+not reported by the pipeline. It runs offline and calls no model.
 
 ### Edit detection
 
-The pooled transformation score excludes removed spans.
+The pooled transformation score leaves out removed spans.
 
 | Edit | Hits | Predicted | Truth | F1 |
 | --- | ---: | ---: | ---: | ---: |
-| removed | 15 | 16 | 51 | 0.4478 |
-| reordered | 3 | 6 | 9 | 0.4000 |
-| speed_change | 14 | 17 | 33 | 0.5600 |
-| mirrored | 11 | 12 | 40 | 0.4231 |
-| cropped | 7 | 14 | 22 | 0.3889 |
-| audio_replaced | 12 | 12 | 25 | 0.6486 |
+| removed | 13 | 15 | 51 | 0.3939 |
+| reordered | 2 | 5 | 9 | 0.2857 |
+| speed_change | 12 | 14 | 33 | 0.5106 |
+| mirrored | 17 | 17 | 40 | 0.5965 |
+| cropped | 4 | 5 | 22 | 0.2963 |
+| audio_replaced | 10 | 10 | 25 | 0.5714 |
 
 ### Segment recovery
 
-A segment may have multiple treatments. Segment recovery requires matching the source interval
-within tolerance. An edit can score on overlap even when the segment fails that stricter check.
+A segment can have several treatments, and counts as found only if its source interval is within tolerance.
+An edit can score on overlap even where the segment fails that stricter check.
 
 | Treatment | Found | Total | Recall |
 | --- | ---: | ---: | ---: |
-| audio_swap | 11 | 25 | 0.4400 |
-| crop | 3 | 22 | 0.1364 |
-| letterbox | 0 | 44 | 0.0000 |
-| mirror | 8 | 40 | 0.2000 |
+| audio_swap | 10 | 25 | 0.4000 |
+| crop | 2 | 22 | 0.0909 |
+| letterbox | 15 | 44 | 0.3409 |
+| mirror | 13 | 40 | 0.3250 |
 | overlay | 1 | 26 | 0.0385 |
 | plain | 9 | 20 | 0.4500 |
-| speed | 11 | 33 | 0.3333 |
+| speed | 9 | 33 | 0.2727 |
 
-The pipeline missed every letterboxed segment and all but one overlay segment. Only three of
-22 cropped segments met the interval tolerance. The low false attribution rate should be read
-alongside the low recall.
+Most of the gate material is missed, including over half of the untreated segments, and nearly all cropped and
+captioned ones. The low false attribution rate has to be read beside that low recall.
 
-## Development run
+## How crops are measured
 
-Before adding centre-crop comparisons and grouping short audio edges into continuous picture blocks,
-mean segment F1 was 0.2434 and pooled transformation F1 was 0.4048. The system found 0 of 22 cropped
-segments and 0 of 44 letterboxed segments. It made one false attribution in 39 withheld segments
-(2.56%, seed 20018). All 40 calls completed without a partial report.
+No crop size or position is given to the detector. Where sound matches a source but the picture does not, the
+frames at that moment are registered by local features. The visible part of the source frame is whatever the
+registration measures, and is stored as `crop_region` in the evidence. The picture is attributed only if its
+pixels also fit that moment of the source better than the moments around it.
 
-The gate split was reused during development, so the runs share the same material.
-The final split was not scored.
+Known limits:
+
+- It needs the clip's own sound. Crops and bars on silent clips, or with replaced or speed-changed sound, are missed.
+- A still or nearly still picture is left unattributed.
+- Crops that remove less than 5% of the width or height are not reported.
+- The benchmark has one crop only, the centre 80% of each side. Other sizes, off-centre and mirrored crops are
+  covered by synthetic tests in `tests/orchestrator/test_framing.py`, not by these numbers.
+
+## Withdrawn numbers
+
+An earlier version of this file reported a cropped F1 of 0.3889 and a transformation F1 of 0.4947. That detector
+compared against the centre 80% of each source, which is exactly the crop the benchmark generator applies, and
+labelled every match against it as a crop. It said nothing about crops in general, so the code was removed and
+the numbers are withdrawn. The crop figures above are lower in part because that knowledge is gone.
+
+## Development on the tune split
+
+The registration step was developed with the `tune` split: 26 montages from 13 sources, seeds 10000–10025. Both
+columns are the same code, with the step disabled in the first. Nothing was adjusted after seeing them. Later
+edits changed error messages, decoding reuse and recorded evidence fields, not the measurement.
+
+| Metric | Without registration | With registration |
+| --- | ---: | ---: |
+| Mean segment F1 | 0.5543 | 0.6601 |
+| Pooled transformation F1 | 0.6147 | 0.7200 |
+| False attribution rate | 2.04% (1/49) | 2.04% (1/49) |
+| Cropped edits: hits / predicted / truth | 0 / 0 / 32 | 13 / 13 / 32 |
+| Cropped segments found | 0 of 32 | 12 of 32 |
+| Letterboxed segments found | 0 of 23 | 9 of 23 |
+| Overlay segments found | 1 of 28 | 1 of 28 |
 
 ## Synthetic acceptance fixtures
 
-The T05 acceptance scorer generated 20 montages from 10 synthetic sources (seeds 10000–10019).
-After the crop citation and CLI error-handling changes, all 40 searches completed with zero
-partial reports and **0 false attributions in 21 withheld segments**. These fixtures passed
-the acceptance thresholds. The gate corpus above shows substantially harder cases.
+The T05 acceptance tests also score 20 generated montages from synthetic sources against fixed thresholds. They
+pass with this version. Those clips are made for testing and are not part of any number above.
