@@ -12,7 +12,7 @@ from pathlib import Path
 import pytest
 
 from ops.conductor import gates, improve
-from ops.conductor.agents import Reply, command
+from ops.conductor.agents import LIMIT, Reply, command
 from ops.conductor.loop import Conductor, parse, runner_lock
 
 CONFIG = {
@@ -343,6 +343,16 @@ def test_only_one_runner_at_a_time(tmp_path):
 def test_parse_takes_the_last_block_and_rejects_prose():
     assert parse('```json\n{"a":1}\n```\n```json\n{"a":2}\n```') == {"a": 2}
     assert parse("approve") is None
+
+
+@pytest.mark.parametrize("text", [
+    "You've hit your 5-hour limit · resets 2:30am (Europe/Paris)",
+    "You've hit your limit",
+    "HTTP 429 rate limit exceeded",
+    "RESOURCE_EXHAUSTED: quota exceeded",
+])
+def test_limit_pattern_catches_windowed_usage_limits(text):
+    assert LIMIT.search(text)
 
 
 def test_the_real_plan_is_complete_and_has_no_cycles():

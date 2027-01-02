@@ -1,0 +1,97 @@
+"""Public HTTP only. Keep the original hostname for Host and TLS verification."""
+
+import ipaddress
+import socket
+from contextlib import contextmanager
+from pathlib import Path
+from tempfile import NamedTemporaryFile
+
+import httpcore
+import httpx
+
+_BLOCKED = ("youtube.com", "youtube-nocookie.com", "youtu.be", "googlevideo.com", "youtube.googleapis.com")
+_MAX_BYTES = 512 * 1024 * 1024
+
+
+def public_address(url: httpx.URL, *, domains: tuple[str, ...] = ()) -> str:
+    host = url.raw_host.decode("ascii").lower().rstrip(".")
+    if url.scheme not in ("http", "https") or not host or url.userinfo or "%" in host:
+        raise ValueError("Unsafe HTTP URL")
+    if any(host == d or host.endswith("." + d) for d in _BLOCKED):
+        raise PermissionError("YouTube media is blocked")
+    if domains and (url.scheme != "https" or not any(host == d or host.endswith("." + d) for d in domains)):
+        raise PermissionError("Blocked off-provider URL")
+
+    rows = socket.getaddrinfo(
+        url.raw_host, url.port or (443 if url.scheme == "https" else 80), type=socket.SOCK_STREAM
+    )
+    if not rows:
+        raise ValueError("No public address")
+    for *_, sockaddr in rows:
+        ip = ipaddress.ip_address(sockaddr[0])
+        if isinstance(ip, ipaddress.IPv6Address):
+            ip = ip.ipv4_mapped or ip
+        if not ip.is_global or ip.is_multicast or ip.is_reserved or getattr(ip, "is_site_local", False):
+            raise PermissionError("Blocked non-public address")
+    return rows[0][4][0]
+
+
+class _PinnedBackend(httpcore.SyncBackend):
+    def __init__(self, address: str):
+        self.address = address
+
+    def connect_tcp(self, host, port, **kwargs):
+        return super().connect_tcp(self.address, port, **kwargs)
+
+
+class _Transport(httpx.HTTPTransport):
+    def __init__(self, address: str):
+        # HTTPX doesn't expose a network_backend constructor argument.
+        self._pool = httpcore.ConnectionPool(network_backend=_PinnedBackend(address))
+
+
+@contextmanager
+def response_for(url: httpx.URL, *, domains=(), headers=None, redirects=0):
+    for hop in range(redirects + 1):
+        address = public_address(url, domains=domains)
+        with (
+            httpx.Client(
+                transport=_Transport(address),
+                trust_env=False,
+                timeout=20,
+                headers={"User-Agent": "Origin/0.0 (video discovery)"},
+            ) as client,
+            client.stream("GET", url, headers=headers) as response,
+        ):
+            if response.has_redirect_location and hop < redirects:
+                url = url.join(response.headers["location"])
+                continue
+            response.raise_for_status()
+            yield response
+            return
+
+
+def download(url: str, *, domains=()) -> Path | None:
+    """Caller owns the returned temporary file and must remove it after ingestion."""
+    with response_for(httpx.URL(url), domains=domains, redirects=5) as response:
+        mime = response.headers.get("content-type", "").partition(";")[0].lower()
+        if (
+            mime
+            and not mime.startswith("video/")
+            and mime not in ("application/octet-stream", "application/ogg")
+        ):
+            return None
+        with NamedTemporaryFile(delete=False) as output:
+            path = Path(output.name)
+            try:
+                for chunk in response.iter_bytes():
+                    if output.tell() + len(chunk) > _MAX_BYTES:
+                        raise ValueError("Media exceeds download limit")
+                    output.write(chunk)
+                if not output.tell():
+                    raise ValueError("Empty media response")
+                output.flush()
+            except BaseException:
+                path.unlink(missing_ok=True)
+                raise
+            return path
