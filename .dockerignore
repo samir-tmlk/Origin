@@ -1,0 +1,21 @@
+# Only what the Dockerfile copies. Keys, local data and tests stay out of the image.
+*
+!pyproject.toml
+!uv.lock
+!src
+!corpus
+!eval
+!demo
+!deploy
+!media
+!web
+corpus/media
+eval/runs
+web/node_modules
+web/.next
+web/out
+web/.conductor
+**/.env
+**/.env.*
+**/__pycache__
+**/.DS_Store
