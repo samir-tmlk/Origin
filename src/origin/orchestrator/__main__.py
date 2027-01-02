@@ -1,0 +1,58 @@
+"""Print a JSON report for a montage and the local corpus."""
+
+import argparse
+import os
+import sys
+from pathlib import Path
+
+from . import decompile
+
+VIDEO_SUFFIXES = {
+    ".avi",
+    ".flv",
+    ".m4v",
+    ".mkv",
+    ".mov",
+    ".mp4",
+    ".mpeg",
+    ".mpg",
+    ".ogg",
+    ".ogv",
+    ".ts",
+    ".webm",
+    ".wmv",
+}
+
+
+def local_sources(folder: Path) -> dict[str, Path]:
+    """Use corpus file stems as source IDs, as in the corpus downloader."""
+    if not folder.exists():
+        return {}
+    sources = {}
+    for path in sorted(folder.iterdir()):
+        if path.suffix.lower() not in VIDEO_SUFFIXES or not path.is_file():
+            continue
+        if path.stem in sources:
+            raise ValueError(f"duplicate source ID {path.stem!r} in {folder}")
+        sources[path.stem] = path
+    return sources
+
+
+def main() -> int:
+    parser = argparse.ArgumentParser(description=__doc__)
+    commands = parser.add_subparsers(required=True)
+    command = commands.add_parser("decompile", help="search $ORIGIN_DATA_DIR/corpus (default data/corpus)")
+    command.add_argument("montage", type=Path)
+    args = parser.parse_args()
+    folder = Path(os.environ.get("ORIGIN_DATA_DIR") or "data") / "corpus"
+    try:
+        report = decompile(args.montage, local_sources(folder))
+    except (OSError, ValueError, RuntimeError) as error:
+        print(f"decompile failed: {error}", file=sys.stderr)
+        return 1
+    print(report.model_dump_json())
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())
