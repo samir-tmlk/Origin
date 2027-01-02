@@ -551,6 +551,7 @@ def test_interpreter_subtitle_mismatch_rejects_unrelated_scene_and_invented_quot
     # Model fabricates quotations when only an unrelated scene exists -> rejected with PerceptionError.
     synthetic_gemini.queue_json(
         {
+            "comparisons": [],
             "explanation": 'The subtitle reads "vote yes" while the speaker says "vote no".',
             "status": "supported",
         }
@@ -561,6 +562,7 @@ def test_interpreter_subtitle_mismatch_rejects_unrelated_scene_and_invented_quot
     # Even without quotes, missing speech/subtitle observations forces INSUFFICIENT.
     synthetic_gemini.queue_json(
         {
+            "comparisons": [],
             "explanation": "The subtitle contradicts what the speaker says.",
             "status": "supported",
         }
@@ -587,19 +589,31 @@ def test_interpreter_subtitle_mismatch_requires_both_speech_and_subtitle_in_wind
 
     # Empty observations -> INSUFFICIENT.
     synthetic_gemini.queue_json(
-        {"explanation": "No speech or subtitles were observed to compare.", "status": "supported"}
+        {
+            "comparisons": [],
+            "explanation": "No speech or subtitles were observed to compare.",
+            "status": "supported",
+        }
     )
     assert interpreter.explain(edit, [], [], ev).status is Status.INSUFFICIENT
 
     # Speech only (no subtitle) -> INSUFFICIENT.
     synthetic_gemini.queue_json(
-        {"explanation": "Only speech was observed, so subtitles cannot be compared.", "status": "supported"}
+        {
+            "comparisons": [],
+            "explanation": "Only speech was observed, so subtitles cannot be compared.",
+            "status": "supported",
+        }
     )
     assert interpreter.explain(edit, [_obs(0, 3, "speech", "We oppose the bill")], [], ev).status is Status.INSUFFICIENT
 
     # Speech and subtitle outside the edit window -> INSUFFICIENT.
     synthetic_gemini.queue_json(
-        {"explanation": "Observations outside the edit interval do not cover this clip.", "status": "supported"}
+        {
+            "comparisons": [],
+            "explanation": "Observations outside the edit interval do not cover this clip.",
+            "status": "supported",
+        }
     )
     out_of_window = [
         _obs(10, 13, "speech", "We oppose the bill"),
@@ -614,6 +628,14 @@ def test_interpreter_subtitle_mismatch_requires_both_speech_and_subtitle_in_wind
     ]
     synthetic_gemini.queue_json(
         {
+            "comparisons": [
+                {
+                    "pair_id": "pair-1",
+                    "speech_quote": "We oppose the bill",
+                    "subtitle_quote": "We support the bill",
+                    "matches": False,
+                }
+            ],
             "explanation": 'The speaker\'s words "We oppose the bill" don\'t match the subtitle "We support the bill."',
             "status": "supported",
         }
@@ -621,15 +643,24 @@ def test_interpreter_subtitle_mismatch_requires_both_speech_and_subtitle_in_wind
     finding = interpreter.explain(edit, in_window, [], ev)
     assert finding.status is Status.SUPPORTED
     assert finding.interpretation is True
+    assert 'speech "We oppose the bill" vs subtitle "We support the bill"' in finding.statement
 
     # Relevant observations exist, but Gemini invents a quote -> PerceptionError.
     synthetic_gemini.queue_json(
         {
+            "comparisons": [
+                {
+                    "pair_id": "pair-1",
+                    "speech_quote": "We demand a vote",
+                    "subtitle_quote": "We support the bill",
+                    "matches": False,
+                }
+            ],
             "explanation": 'The speaker says "We demand a vote" while the subtitle says "We support the bill."',
             "status": "supported",
         }
     )
-    with pytest.raises(PerceptionError, match="quoted text not present in relevant observations"):
+    with pytest.raises(PerceptionError, match="speech quote not present"):
         interpreter.explain(edit, in_window, [], ev)
 
 
@@ -810,7 +841,11 @@ def test_interpreter_subtitle_mismatch_requires_overlapping_same_video_pair(synt
         _obs(20, 21, "subtitle", "Closing credits", ref_id="sub"),
     ]
     synthetic_gemini.queue_json(
-        {"explanation": "Speech and subtitle are from different parts of the clip.", "status": "supported"}
+        {
+            "comparisons": [],
+            "explanation": "Speech and subtitle are from different parts of the clip.",
+            "status": "supported",
+        }
     )
     assert interpreter.explain(wide_edit, disjoint, [], ev).status is Status.INSUFFICIENT
 
@@ -820,7 +855,11 @@ def test_interpreter_subtitle_mismatch_requires_overlapping_same_video_pair(synt
         EditOperation(kind=EditKind.SUBTITLE_MISMATCH, source_id="orig", evidence_ids=["ev-m"]),
     ):
         synthetic_gemini.queue_json(
-            {"explanation": "No single video has both speech and subtitles here.", "status": "supported"}
+            {
+                "comparisons": [],
+                "explanation": "No single video has both speech and subtitles here.",
+                "status": "supported",
+            }
         )
         finding = interpreter.explain(
             cross_edit,
@@ -831,7 +870,13 @@ def test_interpreter_subtitle_mismatch_requires_overlapping_same_video_pair(synt
         assert finding.status is Status.INSUFFICIENT
 
     # Mixed asset_or_source_ids within submitted cannot form a pair -> INSUFFICIENT.
-    synthetic_gemini.queue_json({"explanation": "Different clips cannot be paired.", "status": "supported"})
+    synthetic_gemini.queue_json(
+        {
+            "comparisons": [],
+            "explanation": "Different clips cannot be paired.",
+            "status": "supported",
+        }
+    )
     mixed_sub = [
         _obs(0, 2, "speech", "We oppose the bill", ref_id="sub-1"),
         _obs(0, 2, "subtitle", "We support the bill", ref_id="sub-2"),
@@ -847,6 +892,14 @@ def test_interpreter_subtitle_mismatch_requires_overlapping_same_video_pair(synt
     ]
     synthetic_gemini.queue_json(
         {
+            "comparisons": [
+                {
+                    "pair_id": "pair-1",
+                    "speech_quote": "We oppose the bill",
+                    "subtitle_quote": "We support the bill",
+                    "matches": False,
+                }
+            ],
             "explanation": 'The speaker says "We oppose the bill" while the subtitle reads "We support the bill".',
             "status": "supported",
         }
@@ -861,11 +914,19 @@ def test_interpreter_subtitle_mismatch_requires_overlapping_same_video_pair(synt
     # Quoting an unpaired passage from the same wide window is rejected.
     synthetic_gemini.queue_json(
         {
+            "comparisons": [
+                {
+                    "pair_id": "pair-1",
+                    "speech_quote": "Unrelated intro",
+                    "subtitle_quote": "Unrelated outro",
+                    "matches": False,
+                }
+            ],
             "explanation": 'The speaker says "Unrelated intro" while the subtitle reads "Unrelated outro".',
             "status": "supported",
         }
     )
-    with pytest.raises(PerceptionError, match="quoted text not present in relevant observations"):
+    with pytest.raises(PerceptionError, match="speech quote not present"):
         interpreter.explain(wide_edit, mixed_window, [], ev)
 
     # Source-only subtitle_mismatch (query=None, reference set) requires overlapping pair in source.
@@ -877,6 +938,14 @@ def test_interpreter_subtitle_mismatch_requires_overlapping_same_video_pair(synt
     )
     synthetic_gemini.queue_json(
         {
+            "comparisons": [
+                {
+                    "pair_id": "pair-1",
+                    "speech_quote": "We oppose",
+                    "subtitle_quote": "We support",
+                    "matches": False,
+                }
+            ],
             "explanation": 'The speaker says "We oppose" while the subtitle reads "We support".',
             "status": "supported",
         }
@@ -893,6 +962,253 @@ def test_interpreter_subtitle_mismatch_requires_overlapping_same_video_pair(synt
         ).status
         is Status.SUPPORTED
     )
+
+
+def test_interpreter_subtitle_mismatch_validates_same_pair_and_respective_kinds(synthetic_gemini):
+    """Comparisons must stay within one temporal pair and match speech->speech and subtitle->subtitle."""
+    interpreter = GeminiInterpreter()
+    ev = [_evidence("ev-m", Tier.MEASURED)]
+    edit = EditOperation(
+        kind=EditKind.SUBTITLE_MISMATCH,
+        source_id="orig",
+        query=Interval(start=0, end=12),
+        reference=Interval(start=0, end=12),
+        evidence_ids=["ev-m"],
+    )
+    # Two perfectly matching pairs: both say "yes" at 0s and both say "no" at 9s.
+    two_matching_pairs = [
+        _obs(0, 1, "speech", "yes", ref_id="sub"),
+        _obs(0, 1, "subtitle", "yes", ref_id="sub"),
+        _obs(9, 10, "speech", "no", ref_id="sub"),
+        _obs(9, 10, "subtitle", "no", ref_id="sub"),
+    ]
+
+    # Cross-pair comparison (speech "yes" from pair-1 vs subtitle "no" from pair-2) -> rejected.
+    synthetic_gemini.queue_json(
+        {
+            "comparisons": [
+                {"pair_id": "pair-1", "speech_quote": "yes", "subtitle_quote": "no", "matches": False}
+            ],
+            "explanation": 'The speaker says "yes" while the subtitle reads "no".',
+            "status": "supported",
+        }
+    )
+    with pytest.raises(PerceptionError, match="subtitle quote not present in pair-1 subtitle"):
+        interpreter.explain(edit, two_matching_pairs, [], ev)
+
+    # Claiming mismatch on identical text within a pair -> rejected.
+    synthetic_gemini.queue_json(
+        {
+            "comparisons": [
+                {"pair_id": "pair-1", "speech_quote": "yes", "subtitle_quote": "yes", "matches": False}
+            ],
+            "explanation": 'The speaker says "yes" while the subtitle reads "yes".',
+            "status": "supported",
+        }
+    )
+    with pytest.raises(PerceptionError, match="identical speech and subtitle"):
+        interpreter.explain(edit, two_matching_pairs, [], ev)
+
+    # Honest pair comparisons but free-text explanation mixes quotes across pairs in one clause -> rejected.
+    synthetic_gemini.queue_json(
+        {
+            "comparisons": [
+                {"pair_id": "pair-1", "speech_quote": "yes", "subtitle_quote": "yes", "matches": True},
+                {"pair_id": "pair-2", "speech_quote": "no", "subtitle_quote": "no", "matches": True},
+            ],
+            "explanation": 'The speaker says "yes" while the subtitle reads "no".',
+            "status": "supported",
+        }
+    )
+    with pytest.raises(PerceptionError, match="single validated subtitle pair"):
+        interpreter.explain(edit, two_matching_pairs, [], ev)
+
+    # Empty comparisons cannot yield SUPPORTED even when pairs exist.
+    synthetic_gemini.queue_json(
+        {
+            "comparisons": [],
+            "explanation": "The subtitle disagrees with the speech.",
+            "status": "supported",
+        }
+    )
+    assert interpreter.explain(edit, two_matching_pairs, [], ev).status is Status.INSUFFICIENT
+
+    # Unknown pair_id -> rejected.
+    synthetic_gemini.queue_json(
+        {
+            "comparisons": [
+                {"pair_id": "pair-99", "speech_quote": "yes", "subtitle_quote": "yes", "matches": True}
+            ],
+            "explanation": "The subtitle matches.",
+            "status": "supported",
+        }
+    )
+    with pytest.raises(PerceptionError, match="unknown subtitle pair"):
+        interpreter.explain(edit, two_matching_pairs, [], ev)
+
+    # Honest matching report across both pairs with separate clauses -> accepted with match annotations.
+    synthetic_gemini.queue_json(
+        {
+            "comparisons": [
+                {"pair_id": "pair-1", "speech_quote": "yes", "subtitle_quote": "yes", "matches": True},
+                {"pair_id": "pair-2", "speech_quote": "no", "subtitle_quote": "no", "matches": True},
+            ],
+            "explanation": 'At 0s both say "yes". At 9s both say "no".',
+            "status": "supported",
+        }
+    )
+    matched = interpreter.explain(edit, two_matching_pairs, [], ev)
+    assert matched.status is Status.SUPPORTED
+    assert '[0.0-1.0s match: speech "yes" vs subtitle "yes"]' in matched.statement
+    assert '[9.0-10.0s match: speech "no" vs subtitle "no"]' in matched.statement
+
+    # Cherry-picking different substrings from identical speech and subtitle to claim mismatch -> rejected.
+    identical_phrase = [
+        _obs(0, 2, "speech", "yes I agree", ref_id="sub"),
+        _obs(0, 2, "subtitle", "yes I agree", ref_id="sub"),
+    ]
+    synthetic_gemini.queue_json(
+        {
+            "comparisons": [
+                {"pair_id": "pair-1", "speech_quote": "yes", "subtitle_quote": "I agree", "matches": False}
+            ],
+            "explanation": "The subtitle differs.",
+            "status": "supported",
+        }
+    )
+    with pytest.raises(PerceptionError, match="identical speech and subtitle"):
+        interpreter.explain(edit, identical_phrase, [], ev)
+
+    # Swapping speech and subtitle roles within one mismatching pair -> rejected.
+    mismatch_pair = [
+        _obs(0, 3, "speech", "We oppose the bill", ref_id="sub"),
+        _obs(0, 3, "subtitle", "We support the bill", ref_id="sub"),
+    ]
+    synthetic_gemini.queue_json(
+        {
+            "comparisons": [
+                {
+                    "pair_id": "pair-1",
+                    "speech_quote": "We support the bill",
+                    "subtitle_quote": "We oppose the bill",
+                    "matches": False,
+                }
+            ],
+            "explanation": "The subtitle reverses the statement.",
+            "status": "supported",
+        }
+    )
+    with pytest.raises(PerceptionError, match="speech quote not present in pair-1 speech"):
+        interpreter.explain(edit, mismatch_pair, [], ev)
+
+    # Adjacent close pairs (gap < SAMPLING_SECONDS) stay separate because strict overlaps take precedence.
+    close_pairs = [
+        _obs(0, 1, "speech", "yes", ref_id="sub"),
+        _obs(0, 1, "subtitle", "yes", ref_id="sub"),
+        _obs(1.4, 2.4, "speech", "no", ref_id="sub"),
+        _obs(1.4, 2.4, "subtitle", "no", ref_id="sub"),
+    ]
+    synthetic_gemini.queue_json(
+        {
+            "comparisons": [
+                {"pair_id": "pair-1", "speech_quote": "yes", "subtitle_quote": "no", "matches": False}
+            ],
+            "explanation": "Mismatch.",
+            "status": "supported",
+        }
+    )
+    with pytest.raises(PerceptionError, match="subtitle quote not present in pair-1 subtitle"):
+        interpreter.explain(edit, close_pairs, [], ev)
+
+    # Split caption (1 speech overlapping 2 contiguous subtitles) forms one pair and supports joined quote.
+    split_caption = [
+        _obs(0, 4, "speech", "We oppose the bill", ref_id="sub"),
+        _obs(0, 2, "subtitle", "We support", ref_id="sub"),
+        _obs(2, 4, "subtitle", "the bill", ref_id="sub"),
+    ]
+    synthetic_gemini.queue_json(
+        {
+            "comparisons": [
+                {
+                    "pair_id": "pair-1",
+                    "speech_quote": "We oppose the bill",
+                    "subtitle_quote": "We support the bill",
+                    "matches": False,
+                }
+            ],
+            "explanation": "The captions invert the speaker's stance.",
+            "status": "supported",
+        }
+    )
+    assert interpreter.explain(edit, split_caption, [], ev).status is Status.SUPPORTED
+
+
+def test_interpreter_removed_grounds_quotations_in_omitted_source_passage(synthetic_gemini):
+    """REMOVED edits cannot quote submitted observations or non-omitted source context as omitted."""
+    interpreter = GeminiInterpreter()
+    ev = [_evidence("ev-m", Tier.MEASURED)]
+
+    # Exact R1-2 scenario: query=None, omitted source has only a car scene, submitted has "I object" at 100s.
+    removed_no_query = EditOperation(
+        kind=EditKind.REMOVED,
+        source_id="orig",
+        reference=Interval(start=2, end=5),
+        evidence_ids=["ev-m"],
+    )
+    source_car_only = [_obs(2, 5, "scene", "A blue car passes the intersection", ref_id="orig")]
+    submitted_late = [_obs(100, 102, "speech", "I object", ref_id="sub")]
+
+    synthetic_gemini.queue_json(
+        {"explanation": 'The edit removed "I object" from the footage.', "status": "supported"}
+    )
+    with pytest.raises(PerceptionError, match="quoted text not present in relevant observations"):
+        interpreter.explain(removed_no_query, submitted_late, source_car_only, ev)
+    # With query=None, unrelated submitted observations were not even sent to Gemini.
+    _, body = synthetic_gemini.calls[-1]
+    assert "I object" not in body["contents"][0]["parts"][0]["text"]
+
+    # Unquoted description of the omitted car scene IS supported.
+    synthetic_gemini.queue_json(
+        {"explanation": "The edit omits footage of a blue car passing the intersection.", "status": "supported"}
+    )
+    scene_finding = interpreter.explain(removed_no_query, submitted_late, source_car_only, ev)
+    assert scene_finding.status is Status.SUPPORTED
+
+    # Even when edit.query IS set near "I object", quoting submitted words as omitted is rejected.
+    removed_with_query = EditOperation(
+        kind=EditKind.REMOVED,
+        source_id="orig",
+        query=Interval(start=99.5, end=100.5),
+        reference=Interval(start=2, end=5),
+        evidence_ids=["ev-m"],
+    )
+    synthetic_gemini.queue_json(
+        {"explanation": 'The edit removed "I object" from the clip.', "status": "supported"}
+    )
+    with pytest.raises(PerceptionError, match="quoted text not present in relevant observations"):
+        interpreter.explain(removed_with_query, submitted_late, source_car_only, ev)
+
+    # Source speech strictly outside edit.reference (even within SAMPLING_SECONDS) cannot be quoted as omitted.
+    source_with_adjacent_speech = [
+        _obs(1, 2, "speech", "I object", ref_id="orig"),
+        _obs(2, 5, "scene", "A blue car passes the intersection", ref_id="orig"),
+    ]
+    synthetic_gemini.queue_json(
+        {"explanation": 'The edit removed "I object" from the clip.', "status": "supported"}
+    )
+    with pytest.raises(PerceptionError, match="quoted text not present in relevant observations"):
+        interpreter.explain(removed_no_query, [], source_with_adjacent_speech, ev)
+    _, body = synthetic_gemini.calls[-1]
+    assert "I object" not in body["contents"][0]["parts"][0]["text"]
+
+    # REMOVED without edit.reference cannot establish an omitted passage -> INSUFFICIENT.
+    removed_no_ref = EditOperation(
+        kind=EditKind.REMOVED,
+        source_id="orig",
+        evidence_ids=["ev-m"],
+    )
+    synthetic_gemini.queue_json({"explanation": "Something was removed.", "status": "supported"})
+    assert interpreter.explain(removed_no_ref, submitted_late, source_car_only, ev).status is Status.INSUFFICIENT
 
 
 def test_interpreter_quotation_does_not_concatenate_across_kinds_gaps_or_videos(synthetic_gemini):

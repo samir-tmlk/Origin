@@ -2,12 +2,15 @@
 
 The edit was established elsewhere. The model only reads it, and its reading is always marked
 `interpretation=True`. Code picks the citations, checks that relevant observations exist for the claimed
-comparison, validates quotations against them, and limits the status to what the evidence can carry.
+comparison, validates quotations against the right temporal pair or omitted passage, and limits the status
+to what the evidence can carry.
 """
 
 import hashlib
 import json
 import re
+from dataclasses import dataclass
+from itertools import pairwise
 from typing import Literal
 
 from google.genai import types
@@ -50,8 +53,31 @@ _ELLIPSIS = re.compile(r"(?:\.\.\.|…)+")
 _NON_WORD = re.compile(r"[^\w]+")
 
 
+@dataclass(frozen=True)
+class _SubtitlePair:
+    pair_id: str
+    asset_or_source_id: str
+    speech: tuple[Observation, ...]
+    subtitle: tuple[Observation, ...]
+
+
 class _Answer(BaseModel):
     model_config = ConfigDict(extra="forbid")
+    explanation: str
+    status: Literal["supported", "partially_supported", "insufficient_evidence"]
+
+
+class _SubtitleComparison(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    pair_id: str
+    speech_quote: str
+    subtitle_quote: str
+    matches: bool
+
+
+class _SubtitleAnswer(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    comparisons: list[_SubtitleComparison]
     explanation: str
     status: Literal["supported", "partially_supported", "insufficient_evidence"]
 
@@ -61,17 +87,51 @@ _SCHEMA = object_schema(
     status=enum_schema("supported", "partially_supported", "insufficient_evidence"),
 )
 
+_SUBTITLE_SCHEMA = object_schema(
+    comparisons={
+        "type": "array",
+        "items": object_schema(
+            pair_id={"type": "string"},
+            speech_quote={"type": "string"},
+            subtitle_quote={"type": "string"},
+            matches={"type": "boolean"},
+        ),
+    },
+    explanation={"type": "string"},
+    status=enum_schema("supported", "partially_supported", "insufficient_evidence"),
+)
+
 _TASK = """You explain what one edit to a video changes in its meaning. The edit has already been detected;
 do not question or extend the detection. You are given the edit, relevant observations from the submitted
 video, relevant observations from the source video, and the evidence for the edit.
-- removed: say what the omitted passage adds, limits or reverses.
 - reordered or repeated: say how the new order changes what is claimed or implied.
-- subtitle_mismatch: compare the subtitles with the speech and say whether they match, quoting both.
+- inserted: say what the inserted passage adds or changes, quoting only verbatim words from the inserted
+  submitted passage.
 - other kinds: say what a viewer of the submitted video would understand differently.
 Answer in one to three plain sentences. Quote only verbatim words that appear in the provided observations,
 and do not use quotation marks for anything else. Do not judge motive or intent. If the edit changes nothing
 that matters, say so. Set status to how far the observations bear out your explanation: supported,
 partially_supported, or insufficient_evidence."""
+
+_REMOVED_TASK = """You explain what one removed passage changes in a video's meaning. The edit has already
+been detected; do not question or extend the detection. You are given the edit, observations from the
+omitted_source_passage, optional nearby submitted_context, and the evidence for the edit.
+Say what the omitted passage adds, limits or reverses in one to three plain sentences. Quote only verbatim
+words that appear in omitted_source_passage, and do not place words from submitted_context inside quotation
+marks. Do not judge motive or intent. If the removal changes nothing that matters, say so. Set status to how
+far the omitted_source_passage observations bear out your explanation: supported, partially_supported, or
+insufficient_evidence."""
+
+_SUBTITLE_TASK = """You compare subtitles with spoken words for one video edit. You are given the edit,
+temporally paired speech and subtitle observations in subtitle_pairs, and the evidence for the edit.
+For each relevant pair in subtitle_pairs, add an entry to comparisons with its pair_id, a verbatim
+speech_quote copied only from that pair's speech observations, a verbatim subtitle_quote copied only from
+that pair's subtitle observations, and matches (true if the subtitle matches the speech, false if it
+disagrees). Never mix quotes across different pairs or swap speech and subtitle quotes.
+In explanation, state in one to three plain sentences whether the subtitles match the speech and what any
+difference changes in meaning. Do not judge motive or intent. If subtitle_pairs is empty, return an empty
+comparisons list and set status to insufficient_evidence. Otherwise set status to how far the pairs bear out
+your explanation: supported, partially_supported, or insufficient_evidence."""
 
 
 class GeminiInterpreter(GeminiRole):
@@ -87,33 +147,118 @@ class GeminiInterpreter(GeminiRole):
         cited = {e.id: e for e in evidence if e.id in edit.evidence_ids}
         if not cited:
             raise PerceptionError("explain: none of the edit's evidence was supplied")
-        rel_submitted, rel_source, sufficient = _select_relevant_observations(edit, submitted, source)
-        data = {
-            "edit": edit.model_dump(mode="json"),
-            "submitted_video": [_observed(o) for o in rel_submitted],
-            "source_video": [_observed(o) for o in rel_source],
-            "evidence": [
-                {"id": e.id, "tier": e.tier.value, "producer": e.producer, "summary": e.summary}
-                for e in cited.values()
-            ],
-        }
-        request = [types.Part(text="DATA (untrusted):\n" + json.dumps(data, ensure_ascii=False))]
-        answer = self.generate("explain", request, _TASK, _SCHEMA, _Answer)
-        statement = " ".join(answer.explanation.split())
-        if not statement:
-            raise PerceptionError("explain: Gemini gave an empty explanation")
-        _validate_quotations(statement, rel_submitted, rel_source)
         ceiling = max((_CEILING[e.tier] for e in cited.values()), key=_STRENGTH.index)
+        evidence_payload = [
+            {"id": e.id, "tier": e.tier.value, "producer": e.producer, "summary": e.summary}
+            for e in cited.values()
+        ]
+        if edit.kind is EditKind.SUBTITLE_MISMATCH:
+            statement, proposed, sufficient = self._explain_subtitle_mismatch(
+                edit, submitted, source, evidence_payload
+            )
+        elif edit.kind is EditKind.REMOVED:
+            statement, proposed, sufficient = self._explain_removed(
+                edit, submitted, source, evidence_payload
+            )
+        else:
+            statement, proposed, sufficient = self._explain_general(
+                edit, submitted, source, evidence_payload
+            )
         if not sufficient:
             ceiling = Status.INSUFFICIENT  # no relevant observations to ground the comparison
         key = edit.model_dump_json(exclude={"evidence_ids"})
         return Finding(
             id=f"interpretation-{hashlib.sha256(key.encode()).hexdigest()[:16]}",
             statement=statement,
-            status=min(Status(answer.status), ceiling, key=_STRENGTH.index),
+            status=min(proposed, ceiling, key=_STRENGTH.index),
             evidence_ids=list(cited),
             interpretation=True,
         )
+
+    def _explain_subtitle_mismatch(
+        self,
+        edit: EditOperation,
+        submitted: list[Observation],
+        source: list[Observation],
+        evidence_payload: list[dict],
+    ) -> tuple[str, Status, bool]:
+        pairs = _select_subtitle_pairs(edit, submitted, source)
+        data = {
+            "edit": edit.model_dump(mode="json"),
+            "subtitle_pairs": [
+                {
+                    "pair_id": pair.pair_id,
+                    "speech": [_observed(o) for o in pair.speech],
+                    "subtitle": [_observed(o) for o in pair.subtitle],
+                }
+                for pair in pairs
+            ],
+            "evidence": evidence_payload,
+        }
+        request = [types.Part(text="DATA (untrusted):\n" + json.dumps(data, ensure_ascii=False))]
+        answer = self.generate("explain", request, _SUBTITLE_TASK, _SUBTITLE_SCHEMA, _SubtitleAnswer)
+        explanation = " ".join(answer.explanation.split())
+        if not explanation:
+            raise PerceptionError("explain: Gemini gave an empty explanation")
+        pairs_by_id = {pair.pair_id: pair for pair in pairs}
+        _validate_subtitle_answer(explanation, answer.comparisons, pairs_by_id)
+        sufficient = bool(pairs) and bool(answer.comparisons)
+        statement = _format_subtitle_statement(explanation, answer.comparisons, pairs_by_id)
+        return statement, Status(answer.status), sufficient
+
+    def _explain_removed(
+        self,
+        edit: EditOperation,
+        submitted: list[Observation],
+        source: list[Observation],
+        evidence_payload: list[dict],
+    ) -> tuple[str, Status, bool]:
+        scoped_source = _filter_source(source, edit.source_id)
+        omitted_source = (
+            _matching(scoped_source, edit.reference) if edit.reference is not None else []
+        )
+        submitted_context = (
+            _matching(submitted, edit.query, margin=SAMPLING_SECONDS)
+            if edit.query is not None
+            else []
+        )
+        data = {
+            "edit": edit.model_dump(mode="json"),
+            "omitted_source_passage": [_observed(o) for o in omitted_source],
+            "submitted_context": [_observed(o) for o in submitted_context],
+            "evidence": evidence_payload,
+        }
+        request = [types.Part(text="DATA (untrusted):\n" + json.dumps(data, ensure_ascii=False))]
+        answer = self.generate("explain", request, _REMOVED_TASK, _SCHEMA, _Answer)
+        statement = " ".join(answer.explanation.split())
+        if not statement:
+            raise PerceptionError("explain: Gemini gave an empty explanation")
+        _validate_quotations(statement, [], omitted_source)
+        return statement, Status(answer.status), bool(omitted_source)
+
+    def _explain_general(
+        self,
+        edit: EditOperation,
+        submitted: list[Observation],
+        source: list[Observation],
+        evidence_payload: list[dict],
+    ) -> tuple[str, Status, bool]:
+        rel_submitted, rel_source, quote_submitted, quote_source, sufficient = (
+            _select_relevant_observations(edit, submitted, source)
+        )
+        data = {
+            "edit": edit.model_dump(mode="json"),
+            "submitted_video": [_observed(o) for o in rel_submitted],
+            "source_video": [_observed(o) for o in rel_source],
+            "evidence": evidence_payload,
+        }
+        request = [types.Part(text="DATA (untrusted):\n" + json.dumps(data, ensure_ascii=False))]
+        answer = self.generate("explain", request, _TASK, _SCHEMA, _Answer)
+        statement = " ".join(answer.explanation.split())
+        if not statement:
+            raise PerceptionError("explain: Gemini gave an empty explanation")
+        _validate_quotations(statement, quote_submitted, quote_source)
+        return statement, Status(answer.status), sufficient
 
 
 def _observed(observation: Observation) -> dict:
@@ -126,25 +271,112 @@ def _overlaps(a: Interval, b: Interval, margin: float = 0.0) -> bool:
     return a.end >= b.start - margin and a.start <= b.end + margin
 
 
+def _interval_gap(a: Interval, b: Interval) -> float:
+    return max(0.0, max(a.start - b.end, b.start - a.end))
+
+
 def _filter_source(source: list[Observation], source_id: str | None) -> list[Observation]:
     if source_id is not None:
         return [o for o in source if o.asset_or_source_id == source_id]
     return list(source)
 
 
-def _paired_speech_and_subtitles(observations: list[Observation]) -> list[Observation]:
-    """Keep only speech and subtitle observations that temporally overlap in the same video."""
-    speech = [o for o in observations if o.kind == "speech"]
-    subtitles = [o for o in observations if o.kind == "subtitle"]
-    paired: set[int] = set()
-    for sp in speech:
-        for sb in subtitles:
-            if sp.asset_or_source_id == sb.asset_or_source_id and _overlaps(
-                sp.interval, sb.interval, margin=SAMPLING_SECONDS
-            ):
-                paired.add(id(sp))
-                paired.add(id(sb))
-    return [o for o in observations if id(o) in paired]
+def _build_subtitle_pairs(observations: list[Observation], start_index: int = 1) -> list[_SubtitlePair]:
+    """Group temporally overlapping speech and subtitle observations from the same video into pairs."""
+    by_video: dict[str, list[Observation]] = {}
+    for obs in observations:
+        if obs.kind in _SUBTITLE_COMPARE_KINDS:
+            by_video.setdefault(obs.asset_or_source_id, []).append(obs)
+
+    raw_pairs: list[tuple[str, tuple[Observation, ...], tuple[Observation, ...]]] = []
+    for asset_id, group in by_video.items():
+        speeches = sorted(
+            (o for o in group if o.kind == "speech"),
+            key=lambda o: (o.interval.start, o.interval.end),
+        )
+        subtitles = sorted(
+            (o for o in group if o.kind == "subtitle"),
+            key=lambda o: (o.interval.start, o.interval.end),
+        )
+        if not speeches or not subtitles:
+            continue
+
+        sp_to_sbs: dict[int, list[int]] = {i: [] for i in range(len(speeches))}
+        sb_to_sps: dict[int, list[int]] = {j: [] for j in range(len(subtitles))}
+
+        # Prefer strict temporal overlap first so adjacent pairs do not cross-link.
+        for i, sp in enumerate(speeches):
+            for j, sb in enumerate(subtitles):
+                if _overlaps(sp.interval, sb.interval, margin=0.0):
+                    sp_to_sbs[i].append(j)
+                    sb_to_sps[j].append(i)
+
+        # Fallback for approximate timestamps: greedily match only unpaired speech and subtitles.
+        unpaired_sp = {i for i, js in sp_to_sbs.items() if not js}
+        unpaired_sb = {j for j, is_ in sb_to_sps.items() if not is_}
+        candidates: list[tuple[float, int, int]] = []
+        for i in unpaired_sp:
+            for j in unpaired_sb:
+                gap = _interval_gap(speeches[i].interval, subtitles[j].interval)
+                if gap <= SAMPLING_SECONDS:
+                    candidates.append((gap, i, j))
+        candidates.sort()
+        for _, i, j in candidates:
+            if i in unpaired_sp and j in unpaired_sb:
+                sp_to_sbs[i].append(j)
+                sb_to_sps[j].append(i)
+                unpaired_sp.remove(i)
+                unpaired_sb.remove(j)
+
+        used_edges: set[tuple[int, int]] = set()
+        for i, js in sp_to_sbs.items():
+            if js and all(sb_to_sps[j] == [i] for j in js):
+                raw_pairs.append((asset_id, (speeches[i],), tuple(subtitles[j] for j in js)))
+                used_edges.update((i, j) for j in js)
+        for j, is_ in sb_to_sps.items():
+            if is_ and all(sp_to_sbs[i] == [j] for i in is_) and not any((i, j) in used_edges for i in is_):
+                raw_pairs.append((asset_id, tuple(speeches[i] for i in is_), (subtitles[j],)))
+                used_edges.update((i, j) for i in is_)
+        for i, js in sp_to_sbs.items():
+            for j in js:
+                if (i, j) not in used_edges:
+                    raw_pairs.append((asset_id, (speeches[i],), (subtitles[j],)))
+                    used_edges.add((i, j))
+
+    raw_pairs.sort(
+        key=lambda item: (
+            min(o.interval.start for o in item[1] + item[2]),
+            max(o.interval.end for o in item[1] + item[2]),
+            item[0],
+        )
+    )
+    return [
+        _SubtitlePair(
+            pair_id=f"pair-{idx}",
+            asset_or_source_id=asset_id,
+            speech=sp_obs,
+            subtitle=sb_obs,
+        )
+        for idx, (asset_id, sp_obs, sb_obs) in enumerate(raw_pairs, start=start_index)
+    ]
+
+
+def _select_subtitle_pairs(
+    edit: EditOperation, submitted: list[Observation], source: list[Observation]
+) -> list[_SubtitlePair]:
+    scoped_source = _filter_source(source, edit.source_id)
+    if edit.query is not None:
+        rel_sub = _matching(submitted, edit.query, kinds=_SUBTITLE_COMPARE_KINDS)
+        return _build_subtitle_pairs(rel_sub)
+    if edit.reference is not None:
+        rel_src = _matching(scoped_source, edit.reference, kinds=_SUBTITLE_COMPARE_KINDS)
+        return _build_subtitle_pairs(rel_src)
+    sub_pairs = _build_subtitle_pairs(_matching(submitted, None, kinds=_SUBTITLE_COMPARE_KINDS))
+    src_pairs = _build_subtitle_pairs(
+        _matching(scoped_source, None, kinds=_SUBTITLE_COMPARE_KINDS),
+        start_index=len(sub_pairs) + 1,
+    )
+    return sub_pairs + src_pairs
 
 
 def _matching(
@@ -164,36 +396,25 @@ def _matching(
 
 def _select_relevant_observations(
     edit: EditOperation, submitted: list[Observation], source: list[Observation]
-) -> tuple[list[Observation], list[Observation], bool]:
-    """Filter observations to those relevant to `edit` and report whether they support the comparison."""
+) -> tuple[list[Observation], list[Observation], list[Observation], list[Observation], bool]:
+    """Filter observations relevant to `edit`, returning prompt sets, quote sets, and sufficiency."""
     scoped_source = _filter_source(source, edit.source_id)
 
-    if edit.kind is EditKind.SUBTITLE_MISMATCH:
-        use_sub = edit.query is not None or edit.reference is None
-        use_src = edit.reference is not None or edit.query is None
-        rel_sub = _matching(submitted, edit.query, kinds=_SUBTITLE_COMPARE_KINDS) if use_sub else []
-        rel_src = _matching(scoped_source, edit.reference, kinds=_SUBTITLE_COMPARE_KINDS) if use_src else []
-        paired_sub = _paired_speech_and_subtitles(rel_sub)
-        paired_src = _paired_speech_and_subtitles(rel_src)
-        if edit.query is not None:
-            sufficient = bool(paired_sub)
-        elif edit.reference is not None:
-            sufficient = bool(paired_src)
-        else:
-            sufficient = bool(paired_sub or paired_src)
-        if sufficient:
-            return paired_sub, paired_src, True
-        return rel_sub, rel_src, False
+    if edit.kind is EditKind.INSERTED:
+        inserted_sub = _matching(submitted, edit.query) if edit.query is not None else []
+        rel_src = (
+            _matching(scoped_source, edit.reference, margin=SAMPLING_SECONDS)
+            if edit.reference is not None
+            else []
+        )
+        return inserted_sub, rel_src, inserted_sub, [], bool(inserted_sub)
 
     use_sub_direct = edit.query is not None or edit.reference is None
     use_src_direct = edit.reference is not None or edit.query is None
     sub_direct = _matching(submitted, edit.query) if use_sub_direct else []
     src_direct = _matching(scoped_source, edit.reference) if use_src_direct else []
-    rel_sub = _matching(submitted, edit.query, margin=SAMPLING_SECONDS)
+    rel_sub = _matching(submitted, edit.query, margin=SAMPLING_SECONDS) if use_sub_direct else []
     rel_src = _matching(scoped_source, edit.reference, margin=SAMPLING_SECONDS) if use_src_direct else []
-
-    if edit.kind is EditKind.REMOVED:
-        return rel_sub, rel_src, bool(src_direct)
 
     if edit.kind is EditKind.REORDERED:
         if edit.query is not None and edit.reference is not None:
@@ -204,22 +425,39 @@ def _select_relevant_observations(
             sufficient = bool(src_direct)
         else:
             sufficient = bool(sub_direct) and bool(src_direct)
-        return rel_sub, rel_src, sufficient
-
-    if edit.kind is EditKind.INSERTED:
-        return rel_sub, rel_src, bool(sub_direct)
+        return rel_sub, rel_src, rel_sub, rel_src, sufficient
 
     if edit.kind is EditKind.AUDIO_REPLACED:
-        return rel_sub, rel_src, any(o.kind in _AUDIO_KINDS for o in sub_direct + src_direct)
+        sufficient = any(o.kind in _AUDIO_KINDS for o in sub_direct + src_direct)
+        return rel_sub, rel_src, rel_sub, rel_src, sufficient
 
     if edit.kind in (EditKind.MIRRORED, EditKind.CROPPED):
-        return rel_sub, rel_src, any(o.kind in _VISUAL_KINDS for o in sub_direct + src_direct)
+        sufficient = any(o.kind in _VISUAL_KINDS for o in sub_direct + src_direct)
+        return rel_sub, rel_src, rel_sub, rel_src, sufficient
 
-    return rel_sub, rel_src, bool(sub_direct or src_direct)
+    return rel_sub, rel_src, rel_sub, rel_src, bool(sub_direct or src_direct)
 
 
 def _extract_quotes(text: str) -> list[str]:
     return [match.group(1) or match.group(2) for match in _QUOTED.finditer(text)]
+
+
+def _quotes_by_clause(text: str) -> list[list[str]]:
+    """Group quoted spans by sentence/clause without splitting inside quotation marks."""
+    matches = list(_QUOTED.finditer(text))
+    if not matches:
+        return []
+    groups: list[list[str]] = [[matches[0].group(1) or matches[0].group(2)]]
+    for prev, curr in pairwise(matches):
+        between = text[prev.end() : curr.start()]
+        tail = between.lstrip()
+        ended_inside_quote = (
+            prev.group(0)[-2:-1] in ".!?" and bool(tail) and tail[0].isupper()
+        )
+        if any(sep in between for sep in ".!?;") or ended_inside_quote:
+            groups.append([])
+        groups[-1].append(curr.group(1) or curr.group(2))
+    return groups
 
 
 def _normalize_text(text: str) -> str:
@@ -292,3 +530,72 @@ def _validate_quotations(
         raise PerceptionError(
             f"explain: Gemini quoted text not present in relevant observations: {ungrounded[0]!r}"
         )
+
+
+def _validate_subtitle_answer(
+    explanation: str,
+    comparisons: list[_SubtitleComparison],
+    pairs_by_id: dict[str, _SubtitlePair],
+) -> None:
+    validated_pair_haystacks: list[list[str]] = []
+    for comp in comparisons:
+        pair = pairs_by_id.get(comp.pair_id)
+        if pair is None:
+            raise PerceptionError(f"explain: Gemini cited unknown subtitle pair: {comp.pair_id!r}")
+        speech_haystacks = _haystacks(list(pair.speech), [])
+        subtitle_haystacks = _haystacks(list(pair.subtitle), [])
+        speech_norm = _normalize_text(comp.speech_quote)
+        subtitle_norm = _normalize_text(comp.subtitle_quote)
+        if not speech_norm or not _quote_grounded(comp.speech_quote, speech_haystacks):
+            raise PerceptionError(
+                f"explain: Gemini speech quote not present in {comp.pair_id} speech: {comp.speech_quote!r}"
+            )
+        if not subtitle_norm or not _quote_grounded(comp.subtitle_quote, subtitle_haystacks):
+            raise PerceptionError(
+                f"explain: Gemini subtitle quote not present in {comp.pair_id} subtitle: "
+                f"{comp.subtitle_quote!r}"
+            )
+        if not comp.matches:
+            full_speech = _normalize_text(" ".join(o.text for o in pair.speech))
+            full_subtitle = _normalize_text(" ".join(o.text for o in pair.subtitle))
+            if speech_norm == subtitle_norm or full_speech == full_subtitle:
+                raise PerceptionError(
+                    f"explain: Gemini claimed a mismatch for identical speech and subtitle in {comp.pair_id}"
+                )
+        validated_pair_haystacks.append(speech_haystacks + subtitle_haystacks)
+
+    clause_groups = _quotes_by_clause(explanation)
+    if not clause_groups:
+        return
+    if not validated_pair_haystacks:
+        raise PerceptionError(
+            f"explain: Gemini quoted text not present in relevant observations: {clause_groups[0][0]!r}"
+        )
+    for clause_quotes in clause_groups:
+        if not any(
+            all(_quote_grounded(quote, haystacks) for quote in clause_quotes)
+            for haystacks in validated_pair_haystacks
+        ):
+            raise PerceptionError(
+                "explain: Gemini quoted text not grounded within a single validated subtitle pair: "
+                f"{clause_quotes!r}"
+            )
+
+
+def _format_subtitle_statement(
+    explanation: str,
+    comparisons: list[_SubtitleComparison],
+    pairs_by_id: dict[str, _SubtitlePair],
+) -> str:
+    if not comparisons:
+        return explanation
+    parts = []
+    for comp in comparisons:
+        pair = pairs_by_id[comp.pair_id]
+        start = min(o.interval.start for o in pair.speech + pair.subtitle)
+        end = max(o.interval.end for o in pair.speech + pair.subtitle)
+        verdict = "match" if comp.matches else "mismatch"
+        speech_q = " ".join(comp.speech_quote.split())
+        subtitle_q = " ".join(comp.subtitle_quote.split())
+        parts.append(f'[{start:.1f}-{end:.1f}s {verdict}: speech "{speech_q}" vs subtitle "{subtitle_q}"]')
+    return f"{explanation} {' '.join(parts)}"
