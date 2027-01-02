@@ -28,6 +28,7 @@ from origin.contracts import (
     ports,
 )
 
+from .budget import BudgetSpent
 from .ids import content_id
 
 CONTEXT = 5.0  # seconds around a passage that show what it stood next to
@@ -64,7 +65,16 @@ class Interpretation:
     findings: list[Finding] = field(default_factory=list)
     evidence: list[Evidence] = field(default_factory=list)
     unresolved: list[str] = field(default_factory=list)
-    failed: bool = False  # a component failed, as opposed to there being nothing to go on
+    failures: list[str] = field(default_factory=list)  # as opposed to there being nothing to go on
+
+    @property
+    def failed(self) -> bool:
+        return bool(self.failures)
+
+    def fail(self, error: Exception) -> None:
+        """A call that the budget refused is left undone, but nothing failed."""
+        if not isinstance(error, BudgetSpent):
+            self.failures.append(failure_reason(error))
 
     def publish(self, finding: Finding, readings: list[Evidence]) -> None:
         self.findings.append(finding)
@@ -79,7 +89,7 @@ def not_interpreted(timeline: Timeline, reason: str, failed: bool = False) -> In
     """Every edit that would have been explained, and the subtitle check, with why there is none."""
     unresolved = [_skipped(edit, reason) for edit in timeline.edits if edit.kind in _MEANING]
     unresolved.append(f"Subtitles were not checked against speech: {reason}")
-    return Interpretation(unresolved=unresolved, failed=failed)
+    return Interpretation(unresolved=unresolved, failures=[reason] if failed else [])
 
 
 def interpret(
@@ -89,9 +99,9 @@ def interpret(
     try:
         submitted = roles.perceiver.observe(submission, submission.id)
     except Exception as error:  # noqa: BLE001 - whatever a component raises, the measured report stands
-        return not_interpreted(
-            timeline, f"watching the submission failed: {failure_reason(error)}", failed=True
-        )
+        failed = not isinstance(error, BudgetSpent)
+        what = "watching the submission failed" if failed else "the submission was not watched"
+        return not_interpreted(timeline, f"{what}: {failure_reason(error)}", failed=failed)
 
     out = Interpretation()
     for edit in timeline.edits:
@@ -108,24 +118,24 @@ def interpret(
                     reason = "the model reported nothing in the source passage"
                     out.unresolved.append(_skipped(edit, reason, part))
                     continue
-                near = [o for o in submitted if _gap(o.interval, view.query) <= CONTEXT]
-                readings = [_reading(seen) for seen in (near, source) if seen]
+                near = [o for o in submitted if apart(o.interval, view.query) <= CONTEXT]
+                readings = [reading_of(seen) for seen in (near, source) if seen]
                 measured = [e for e in evidence if e.id in edit.evidence_ids]
                 out.publish(_explained(view, submitted, source, measured, readings, roles, part), readings)
             except Exception as error:  # noqa: BLE001 - as above
                 out.unresolved.append(_skipped(edit, failure_reason(error), part))
-                out.failed = True
+                out.fail(error)
 
     differing, unpaired = _compare_subtitles(submitted)
     for group in unpaired:
-        reading = _reading(group)
+        reading = reading_of(group)
         out.keep([reading])
         out.unresolved.append(
-            f"Subtitles at {_seconds(_span(group))} could not be checked against speech "
+            f"Subtitles at {seconds(_span(group))} could not be checked against speech "
             f"because no nearby speech was transcribed (observed text in {reading.id})."
         )
     if differing:
-        reading = _reading(differing)
+        reading = reading_of(differing)
         check = EditOperation(
             kind=EditKind.SUBTITLE_MISMATCH, query=_span(differing), evidence_ids=[reading.id]
         )
@@ -135,10 +145,10 @@ def interpret(
             # Unequal transcripts only prompted the check. Without its result they do not show a mismatch.
             out.keep([reading])
             out.unresolved.append(
-                f"Whether the subtitles at {_seconds(check.query)} match the speech was not interpreted "
+                f"Whether the subtitles at {seconds(check.query)} match the speech was not interpreted "
                 f"(what the model transcribed there is in {reading.id}): {failure_reason(error)}"
             )
-            out.failed = True
+            out.fail(error)
     return out
 
 
@@ -146,14 +156,14 @@ def failure_reason(error: Exception) -> str:
     return " ".join(str(error).split())[:MAX_REASON] or type(error).__name__
 
 
-def _seconds(span: Interval) -> str:
+def seconds(span: Interval) -> str:
     return f"{span.start:.2f}-{span.end:.2f}s"
 
 
 def _skipped(edit: EditOperation, reason: str, part: Interval | None = None) -> str:
     """Says that an edit, or only the part of it under one shot, has no explanation."""
-    under = f" under the picture at {_seconds(part)}" if part else ""
-    place = f"{edit.source_id} {_seconds(edit.reference)}"
+    under = f" under the picture at {seconds(part)}" if part else ""
+    place = f"{edit.source_id} {seconds(edit.reference)}"
     return f"The {_MEANING[edit.kind]} at {edit.query.start:.2f}s ({place}) was not interpreted{under}: {reason}"
 
 
@@ -205,9 +215,16 @@ def _watch_source(edit: EditOperation, perceiver: ports.Perceiver, passage: Pass
     wanted = edit.reference
     if edit.kind is EditKind.REORDERED:
         wanted = Interval(start=max(wanted.start - CONTEXT, 0.0), end=wanted.end + CONTEXT)
+    return watch(edit.source_id, wanted, perceiver, passage)
+
+
+def watch(
+    source_id: str, wanted: Interval, perceiver: ports.Perceiver, passage: Passage
+) -> list[Observation]:
+    """Observations of one passage of a source that we hold, on the clock of the whole source."""
     with TemporaryDirectory(prefix="origin-passage-") as folder:
-        clip, held = passage(edit.source_id, wanted, Path(folder))
-        seen = perceiver.observe(clip, edit.source_id)
+        clip, held = passage(source_id, wanted, Path(folder))
+        seen = perceiver.observe(clip, source_id)
     placed = []
     for observation in seen:
         # The file can run a frame longer than the passage.
@@ -236,7 +253,7 @@ def _explained(
         raise ValueError("the explanation cites evidence that it was not given")
     # The readings hold the words the explanation rests on. Without them the Skeptic could not check it.
     cited = [*evidence, *readings]
-    scope = f"Under the picture at {_seconds(part)}: " if part else ""
+    scope = f"Under the picture at {seconds(part)}: " if part else ""
     finding = proposed.model_copy(
         update={
             "statement": scope + proposed.statement,
@@ -245,17 +262,25 @@ def _explained(
             "supersedes": None,
         }
     )
-    verdict = roles.skeptic.challenge(
+    return challenged(finding, cited, roles.skeptic)
+
+
+def challenged(finding: Finding, cited: list[Evidence], skeptic: ports.Skeptic) -> Finding:
+    """The finding after the Skeptic. Raises if the Skeptic did more than keep or lower its status."""
+    verdict = skeptic.challenge(
         finding.model_copy(deep=True), [item.model_copy(deep=True) for item in cited]
     )
     if verdict.status is not finding.status and verdict.status not in _LOWER[finding.status]:
-        raise ValueError("the challenge tried to raise the status of the explanation")
+        raise ValueError("the challenge tried to raise the status of the finding")
     if not verdict.statement.startswith(finding.statement):
-        raise ValueError("the challenge rewrote the explanation")
-    return verdict.model_copy(update={"evidence_ids": finding.evidence_ids, "interpretation": True})
+        raise ValueError("the challenge rewrote the finding")
+    interpretation = finding.interpretation or verdict.interpretation
+    return verdict.model_copy(
+        update={"evidence_ids": finding.evidence_ids, "interpretation": interpretation}
+    )
 
 
-def _reading(observations: list[Observation]) -> Evidence:
+def reading_of(observations: list[Observation]) -> Evidence:
     """What a model reported about one video, as evidence that the explanation can be checked against."""
     first, span = observations[0], _span(observations)
     data = {
@@ -291,7 +316,7 @@ def _span(observations: list[Observation]) -> Interval:
     )
 
 
-def _gap(a: Interval, b: Interval) -> float:
+def apart(a: Interval, b: Interval) -> float:
     return max(0.0, a.start - b.end, b.start - a.end)
 
 
@@ -335,7 +360,7 @@ def _compare_subtitles(submitted: list[Observation]) -> tuple[list[Observation],
         if not nearby:
             continue
         fragment = next(iter(span.values()))
-        gap, j = min((_gap(fragment, spans[j][other]), j) for j in nearby)
+        gap, j = min((apart(fragment, spans[j][other]), j) for j in nearby)
         if gap <= NEAR:
             left, right = sorted((i, j))
             ends[left] = max(ends[left], right)

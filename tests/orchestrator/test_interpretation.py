@@ -23,7 +23,7 @@ from origin.contracts import (
     Tier,
     Timeline,
 )
-from origin.orchestrator import decompile
+from origin.orchestrator import Budget, decompile, investigate
 from origin.orchestrator.decode import cut
 from origin.orchestrator.interpret import Roles, interpret
 
@@ -363,6 +363,24 @@ def joined(path, first, second, out):
     )
     ffmpeg("-i", path, "-filter_complex", graph, "-map", "[v]", "-map", "[s]", out)
     return out
+
+
+@pytest.mark.parametrize("tokens", [2_000_000, 0])
+def test_an_investigation_uses_gemini_within_its_budget(sources, tmp_path, gemini, tokens):
+    query = joined(sources["one"], (1, 4), (7, 10), tmp_path / "query.mp4")
+    report = investigate(query, sources, budget=Budget(model_tokens=tokens))
+    # A budget that refuses a call is not a failure.
+    assert report.investigation.state == "complete"
+    assert [e.kind for e in report.timeline.edits] == [EditKind.REMOVED]
+    if tokens:
+        explained, matched = report.findings
+        assert "if it is safe" in explained.statement and "the same picture as one" in matched.statement
+        assert {f.status for f in report.findings} == {Status.PARTIAL}
+        assert report.stop_reason == "Every interval attributed" and not report.unresolved
+    else:
+        assert not gemini and not report.findings
+        assert "Model token budget (0) spent" in report.stop_reason
+        assert any("removed passage" in note and "budget" in note for note in report.unresolved)
 
 
 @pytest.mark.parametrize("unset", ["GEMINI_API_KEY", "ORIGIN_MODEL_PERCEPTION", "ORIGIN_MODEL_REASONING"])
