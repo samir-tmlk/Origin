@@ -61,23 +61,27 @@ The live app must stay up until **January 16** ([rules](../docs/hackathon.md)).
 |---|---|---|
 | Maximum instances (`--max-instances`) | 1 | Requests wait or are refused |
 | Maximum upload size | 30 MB, also for a submitted URL | 413; 422 for a URL, whose download stops there |
-| Maximum video duration | 3 minutes | 422 |
+| Maximum submitted video duration | 3 minutes | 422 |
 | Per-visitor daily limit on model calls | 60 (`VISITOR_CALLS`) | 429 until 00:00 UTC |
 | Global daily limit on model calls | 400 (`GLOBAL_CALLS`) | 429 for everyone until 00:00 UTC |
 | Montages built | 40 per visitor and 400 in total a day | 429 until 00:00 UTC |
 | Work at once | 3 submissions being checked, 8 investigations being checked, queued or running, 3 montages | 503, try again |
 | Investigations expire | After 24 hours; earlier if uploads exceed 1 GB, oldest first | 404, and the files are deleted |
 
-Every call to Gemini is counted before it is made, and failed calls count too. Accepting a submission counts as its first
-call; if that call is made only after 00:00 UTC, it is counted again, on the new day. An investigation that reaches the
-limit part way keeps its measured results and says what was not explained. Visitors behind one address, such as an
-office, share a limit.
+Accepting a submission reserves the first model call. Each subsequent call reserves another slot before preparation.
+Failed attempts count too. If queuing or video processing crosses 00:00 UTC, generation also requires a slot on the
+new day. An investigation that reaches the limit part way keeps its measured results and says what was not explained.
+Visitors behind one address, such as an office, share a limit.
 
 **Expected cost.** One instance with 2 vCPU and 8 GiB, always on, is about **$4.50 a day**, before a free tier worth about
 $5 a month: 86,400 s × (2 × $0.000018 + 8 × $0.000002), the us-central1
-[prices](https://cloud.google.com/run/pricing) read on 2027-01-02. Gemini comes on top: at most 400 calls a day, each
-about at most 3 minutes of video. The service logs the tokens of each call, so run one investigation and multiply by the
-current price. Traffic is also charged, and is limited only by what one instance can send.
+[prices](https://cloud.google.com/run/pricing) read on 2027-01-02.
+
+Gemini costs extra. The default global limit caps generation at 400 calls per UTC day. The three-minute limit applies
+only to submissions. Gemini can also watch an entire passage removed from a corpus video, which can exceed three
+minutes. The call limit therefore sets no fixed token or dollar budget. To estimate spend, run investigations that
+include long removals and apply each configured model's current rates to the token counts in the service logs.
+Traffic is also charged, and is limited only by what one instance can send.
 
 To change a setting, run the script again with for example `VISITOR_CALLS=120 GLOBAL_CALLS=800`. Others are `REGION`,
 `SERVICE`, `CPU`, `MEMORY` and `MIN_INSTANCES`. `MIN_INSTANCES=0` is cheaper, but after a quiet period the next visitor

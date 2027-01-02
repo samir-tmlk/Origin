@@ -138,3 +138,18 @@ def test_where_counts_are_kept(tmp_path, monkeypatch):
     monkeypatch.setenv("ORIGIN_QUOTA_BUCKET", "counts")
     assert isinstance(_counts.counts_in("c.json", tmp_path), _counts.BucketCounts)
     assert _counts.counts_in("c.json", tmp_path, tmp_path / "told").file == tmp_path / "told" / "c.json"
+
+
+def test_reservation_write_that_finishes_tomorrow_also_counts_tomorrow(bucket):
+    now = NOON.replace(hour=23, minute=59)
+    quota = Quota(_counts.BucketCounts("counts", "calls.json", bucket.client), lambda: now, 1, 1)
+
+    def midnight():
+        nonlocal now
+        now += timedelta(minutes=1)
+
+    bucket.before_write = midnight
+    allowance = Allowance(quota, "a", None)
+    assert allowance.spend() == "2027-01-06"
+    with pytest.raises(Exhausted):
+        quota.check("a")

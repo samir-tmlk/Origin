@@ -134,15 +134,18 @@ def _daily(variable: str, default: int) -> int:
     return int(value)
 
 
-def _gemini_roles() -> dict[str, object]:
-    """The models that the default pipeline would use by itself, so that their calls can be counted."""
+def _quota_roles(roles: dict[str, object]) -> dict[str, object]:
+    """Identify Gemini roles, including the defaults, for a quota check at generation time."""
     from origin.orchestrator import GEMINI_SETTINGS
 
-    if not all(map(_is_set, GEMINI_SETTINGS)):
+    if not roles and not all(map(_is_set, GEMINI_SETTINGS)):
         return {}  # then the pipeline asks no model either
     from origin.perception import GeminiInterpreter, GeminiPerceiver, GeminiSkeptic
 
-    return {"perceiver": GeminiPerceiver(), "interpreter": GeminiInterpreter(), "skeptic": GeminiSkeptic()}
+    classes = (GeminiPerceiver, GeminiInterpreter, GeminiSkeptic)
+    if not roles:
+        roles = {"perceiver": GeminiPerceiver(), "interpreter": GeminiInterpreter(), "skeptic": GeminiSkeptic()}
+    return {name: _public.Gemini(role) if isinstance(role, classes) else role for name, role in roles.items()}
 
 
 def create_app(
@@ -250,8 +253,8 @@ def create_app(
             raise ValueError("fixture_mode replays a recording; it cannot be combined with a real pipeline")
         given = {"perceiver": perceiver, "interpreter": interpreter, "skeptic": skeptic}
         roles = {name: role for name, role in given.items() if role is not None}
-        if quota is not None and pipeline is None and not roles:
-            roles = _gemini_roles()
+        if quota is not None and (pipeline is None or roles):
+            roles = _quota_roles(roles)
         corpus = _run.Corpus(corpus_dir, manifest_path, open_only) if corpus_dir is not None else None
         investigations = _run.Investigations(
             ledger, data_dir, pipeline, corpus, roles, limits, quota, clock

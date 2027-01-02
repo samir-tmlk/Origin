@@ -18,6 +18,8 @@ from datetime import UTC, datetime
 from pathlib import Path
 from typing import BinaryIO
 
+import httpx
+
 from origin.contracts import Investigation, Lead, LedgerEvent, Report, Source, ports
 from origin.ledger import fold_report
 
@@ -256,9 +258,12 @@ class Investigations:
             try:
                 for source in connector.search(Lead(id="submission", kind="url", value=url)):
                     path = connector.fetch(source)
-            except Exception as error:  # whatever stopped it, there is no video to examine
-                _log.info("could not fetch a submitted address", exc_info=True)
-                raise Refused(f"the address could not be fetched: {reason(error)}") from error
+            except Exception as error:  # noqa: BLE001 - any connector failure refuses the submission
+                # HTTPX exception messages can include a signed URL, including after a redirect.
+                kind = type(error).__name__
+                _log.info("could not fetch a submitted address (%s)", kind)
+                detail = kind if isinstance(error, httpx.HTTPError) else reason(error)
+                raise Refused(f"the address could not be fetched: {detail}") from None
             if path is None:
                 raise Refused("the address does not lead to a video file")
             try:

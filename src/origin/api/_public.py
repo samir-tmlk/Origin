@@ -188,11 +188,50 @@ class Allowance:
         self._paid_on = paid_on
         self._lock = threading.Lock()
 
-    def spend(self) -> None:
+    def spend(self) -> str:
         with self._lock:
             paid_on, self._paid_on = self._paid_on, None
-        if paid_on is None or paid_on < self.quota.today():
-            self.quota.spend(self.address)
+        # A remote counter write can itself span midnight.
+        while paid_on is None or paid_on < self.quota.today():
+            paid_on = self.quota.spend(self.address)
+        return paid_on
+
+
+@dataclass(frozen=True)
+class Gemini:
+    """Keep the original role's lazy SDK client shared, but scope its quota to a single call."""
+
+    role: object
+
+    def leads(self, observations):
+        return self.role.leads(observations)
+
+    def for_call(self, allowance: Allowance):
+        paid_on = allowance.spend()
+        ticket = Allowance(allowance.quota, allowance.address, paid_on)
+        client = _GeminiClient(self.role.client, ticket)
+        return type(self.role)(client=client, model=self.role.model)
+
+
+class _GeminiClient:
+    """Files API preparation can take minutes. Revalidate the reservation at generation."""
+
+    def __init__(self, client, ticket: Allowance):
+        self.client = client
+        self.ticket = ticket
+
+    @property
+    def files(self):
+        return self.client.files
+
+    @property
+    def models(self):
+        return self
+
+    def generate_content(self, **kwargs):
+        generate = self.client.models.generate_content
+        self.ticket.spend()
+        return generate(**kwargs)
 
 
 class Metered:
@@ -202,20 +241,23 @@ class Metered:
         self._role = role
         self._allowance = allowance
 
-    def observe(self, asset_or_url, ref_id):
+    def _for_call(self):
+        if isinstance(self._role, Gemini):
+            return self._role.for_call(self._allowance)
         self._allowance.spend()
-        return self._role.observe(asset_or_url, ref_id)
+        return self._role
+
+    def observe(self, asset_or_url, ref_id):
+        return self._for_call().observe(asset_or_url, ref_id)
 
     def leads(self, observations):  # drawn from the observations by code
         return self._role.leads(observations)
 
     def explain(self, edit, submitted, source, evidence):
-        self._allowance.spend()
-        return self._role.explain(edit, submitted, source, evidence)
+        return self._for_call().explain(edit, submitted, source, evidence)
 
     def challenge(self, finding, evidence):
-        self._allowance.spend()
-        return self._role.challenge(finding, evidence)
+        return self._for_call().challenge(finding, evidence)
 
 
 class PrivateLedger:

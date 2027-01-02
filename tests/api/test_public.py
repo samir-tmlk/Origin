@@ -556,3 +556,62 @@ def test_without_public_mode_nothing_is_limited_or_hidden(tmp_path, video):
         assert b.get(f"/investigations/{created.json()['id']}").status_code == 200
     assert not (tmp_path / "model-calls.json").exists()
     assert Path(tmp_path / "ledger.sqlite").exists()
+
+
+@pytest.mark.parametrize("other", [None, A, B], ids=["available", "visitor-full", "global-full"])
+def test_midnight_during_gemini_file_preparation(tmp_path, video, monkeypatch, other):
+    from unittest.mock import Mock
+
+    from google.genai import types
+
+    clock = Clock()
+    clock.now = clock.now.replace(hour=23, minute=59)
+    for name in GEMINI_SETTINGS:
+        monkeypatch.setenv(name, "test")
+    sdk = Mock()
+    sdk.models.generate_content.side_effect = RuntimeError("offline generation attempt")
+
+    def upload(**kwargs):
+        clock.now += timedelta(minutes=2)
+        if other:
+            app.state.investigations.quota.spend(other["X-Forwarded-For"])
+        return types.File(name="files/test", uri="https://example.org/video", state="ACTIVE")
+
+    sdk.files.upload.side_effect = upload
+
+    # A valid MP4 free-space box puts the submission over the Gemini inline limit.
+    size = 15 * 1024 * 1024
+    large = video + size.to_bytes(4, "big") + b"free" + bytes(size - 8)
+    folder, manifest = tmp_path / "corpus", tmp_path / "manifest.json"
+    folder.mkdir()
+    manifest.write_text('{"videos": []}')
+    app = public(
+        tmp_path, clock=clock, corpus_dir=folder, manifest_path=manifest,
+        visitor_daily_model_limit=1, global_daily_model_limit=1 if other == B else 2,
+    )
+    monkeypatch.setattr("google.genai.Client", lambda **kwargs: sdk)
+    with TestClient(app) as client:
+        run = post(client, large).json()["id"]
+        problems = client.get(f"/investigations/{run}").json()["unresolved"]
+        assert ("daily limit" if other else "offline generation") in " ".join(problems)
+        assert post(client, video).status_code == 429
+    sdk.files.delete.assert_called_once_with(name="files/test")
+    assert sdk.models.generate_content.call_count == (0 if other else 1)
+    counts = json.loads((tmp_path / "model-calls.json").read_text())
+    assert counts["day"] == "2027-01-06"
+    assert counts["visitors"] == {(other or A)["X-Forwarded-For"]: 1}
+
+
+def test_failed_fetch_does_not_log_a_signed_url(web, caplog):
+    caplog.set_level("WARNING", logger="httpx")
+    caplog.set_level("INFO", logger="origin.api")
+
+    def respond(request):
+        if not request.url.query:
+            return httpx.Response(302, headers={"Location": "/private.mp4?signature=secret-value"})
+        return httpx.Response(403)
+
+    refused = web(respond)
+    assert refused.status_code == 422
+    assert "HTTPStatusError" in caplog.text
+    assert "secret-value" not in caplog.text + refused.text
