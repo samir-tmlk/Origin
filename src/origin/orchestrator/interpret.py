@@ -13,6 +13,7 @@ from tempfile import TemporaryDirectory
 from typing import NamedTuple
 
 from origin.contracts import (
+    EPSILON,
     EditKind,
     EditOperation,
     Evidence,
@@ -28,7 +29,6 @@ from origin.contracts import (
 
 from .ids import content_id
 
-MAX_EDITS = 8  # each takes up to three model calls
 CONTEXT = 5.0  # seconds around a passage that show what it stood next to
 NEAR = 1.0  # seconds by which the times a model gives may be off
 MAX_REASON = 300  # characters of an error repeated in the report
@@ -67,6 +67,9 @@ class Interpretation:
 
     def publish(self, finding: Finding, readings: list[Evidence]) -> None:
         self.findings.append(finding)
+        self.keep(readings)
+
+    def keep(self, readings: list[Evidence]) -> None:
         known = {e.id for e in self.evidence}
         self.evidence.extend(e for e in readings if e.id not in known)
 
@@ -88,23 +91,27 @@ def interpret(
         return not_interpreted(timeline, f"watching the submission failed: {_reason(error)}", failed=True)
 
     out = Interpretation()
-    edits = [edit for edit in timeline.edits if edit.kind in _MEANING]
-    for edit in edits[:MAX_EDITS]:
-        try:
-            compared = _against_original(edit, timeline)
-            source = _watch_source(compared, roles.perceiver, passage)
-            if not source:
-                out.unresolved.append(_skipped(edit, "the model reported nothing in the source passage"))
-                continue
-            near = [o for o in submitted if _gap(o.interval, edit.query) <= CONTEXT]
-            readings = [_reading(seen) for seen in (near, source) if seen]
-            measured = [e for e in evidence if e.id in edit.evidence_ids]
-            out.publish(_explained(compared, submitted, source, measured, readings, roles), readings)
-        except Exception as error:  # noqa: BLE001 - as above
-            out.unresolved.append(_skipped(edit, _reason(error)))
-            out.failed = True
-    for edit in edits[MAX_EDITS:]:
-        out.unresolved.append(_skipped(edit, f"only the first {MAX_EDITS} edits are sent to the model"))
+    for edit in timeline.edits:
+        if edit.kind not in _MEANING:
+            continue
+        views, unseen = _against_original(edit, timeline)
+        for part in unseen:
+            out.unresolved.append(_skipped(edit, "no attributed picture shows what the original sound was", part))
+        for view in views:
+            part = view.query if unseen or len(views) > 1 else None
+            try:
+                source = _watch_source(view, roles.perceiver, passage)
+                if not source:
+                    reason = "the model reported nothing in the source passage"
+                    out.unresolved.append(_skipped(edit, reason, part))
+                    continue
+                near = [o for o in submitted if _gap(o.interval, view.query) <= CONTEXT]
+                readings = [_reading(seen) for seen in (near, source) if seen]
+                measured = [e for e in evidence if e.id in edit.evidence_ids]
+                out.publish(_explained(view, submitted, source, measured, readings, roles, part), readings)
+            except Exception as error:  # noqa: BLE001 - as above
+                out.unresolved.append(_skipped(edit, _reason(error), part))
+                out.failed = True
 
     if differing := _differing_subtitles(submitted):
         reading = _reading(differing)
@@ -114,9 +121,11 @@ def interpret(
         try:
             out.publish(_explained(check, differing, [], [reading], [], roles), [reading])
         except Exception as error:  # noqa: BLE001 - as above
-            where = f"{check.query.start:.2f}-{check.query.end:.2f}s"
+            # Unequal transcripts only prompted the check. Without its result they do not show a mismatch.
+            out.keep([reading])
             out.unresolved.append(
-                f"Subtitles at {where} differ from the speech; this was not interpreted: {_reason(error)}"
+                f"Whether the subtitles at {_seconds(check.query)} match the speech was not interpreted "
+                f"(what the model transcribed there is in {reading.id}): {_reason(error)}"
             )
             out.failed = True
     return out
@@ -126,36 +135,54 @@ def _reason(error: Exception) -> str:
     return " ".join(str(error).split())[:MAX_REASON] or type(error).__name__
 
 
-def _skipped(edit: EditOperation, reason: str) -> str:
-    place = f"{edit.source_id} {edit.reference.start:.2f}-{edit.reference.end:.2f}s"
-    return f"The {_MEANING[edit.kind]} at {edit.query.start:.2f}s ({place}) was not interpreted: {reason}"
+def _seconds(span: Interval) -> str:
+    return f"{span.start:.2f}-{span.end:.2f}s"
 
 
-def _against_original(edit: EditOperation, timeline: Timeline) -> EditOperation:
-    """For replaced sound, the same edit seen from the picture's source, which has the sound it replaced.
+def _skipped(edit: EditOperation, reason: str, part: Interval | None = None) -> str:
+    """Says that an edit, or only the part of it under one shot, has no explanation."""
+    under = f" under the picture at {_seconds(part)}" if part else ""
+    place = f"{edit.source_id} {_seconds(edit.reference)}"
+    return f"The {_MEANING[edit.kind]} at {edit.query.start:.2f}s ({place}) was not interpreted{under}: {reason}"
+
+
+def _against_original(edit: EditOperation, timeline: Timeline) -> tuple[list[EditOperation], list[Interval]]:
+    """For replaced sound, the same edit seen from each shot under it, and the parts without a known shot.
 
     The measured edit names where the new sound is from. The submission already plays that; what a viewer
-    misses is what was said with the picture. Where several shots play under it, the longest is compared.
+    misses is what was said with the picture. One replacement can run under several shots, each with its own
+    original sound, and an explanation compares a single source passage, so every shot is a view of its own.
     """
     if edit.kind is not EditKind.AUDIO_REPLACED:
-        return edit
-    shared = {
-        i: min(block.query.end, edit.query.end) - max(block.query.start, edit.query.start)
-        for i, block in enumerate(timeline.blocks)
-        if block.source_id is not None
-    }
-    longest = max(shared, key=shared.get, default=None)
-    if longest is None or shared[longest] <= 0:
-        raise ValueError("no attributed picture shows what the original sound was")
-    block = timeline.blocks[longest]
-    rate = (block.reference.end - block.reference.start) / (block.query.end - block.query.start)
-    start, end = max(block.query.start, edit.query.start), min(block.query.end, edit.query.end)
-    reference = Interval(
-        start=block.reference.start + (start - block.query.start) * rate,
-        end=block.reference.start + (end - block.query.start) * rate,
-    )
-    update = {"source_id": block.source_id, "query": Interval(start=start, end=end), "reference": reference}
-    return edit.model_copy(update=update)
+        return [edit], []
+    views: list[EditOperation] = []
+    unseen: list[Interval] = []
+    for block in timeline.blocks:
+        start, end = max(block.query.start, edit.query.start), min(block.query.end, edit.query.end)
+        if end - start <= EPSILON:  # rounding between neighbours
+            continue
+        query = Interval(start=start, end=end)
+        if block.source_id is None:
+            unseen.append(query)
+            continue
+        rate = (block.reference.end - block.reference.start) / (block.query.end - block.query.start)
+        reference = Interval(
+            start=block.reference.start + (start - block.query.start) * rate,
+            end=block.reference.start + (end - block.query.start) * rate,
+        )
+        last = views[-1] if views else None
+        if (
+            last
+            and last.source_id == block.source_id
+            and abs(start - last.query.end) <= EPSILON
+            and abs(reference.start - last.reference.end) <= EPSILON
+        ):  # one shot, which the timeline divides where a sound starts or stops
+            query = Interval(start=last.query.start, end=end)
+            reference = Interval(start=last.reference.start, end=reference.end)
+            views.pop()
+        update = {"source_id": block.source_id, "query": query, "reference": reference}
+        views.append(edit.model_copy(update=update))
+    return views, unseen if views or unseen else [edit.query]
 
 
 def _watch_source(edit: EditOperation, perceiver: ports.Perceiver, passage: Passage) -> list[Observation]:
@@ -187,15 +214,25 @@ def _explained(
     evidence: list[Evidence],
     readings: list[Evidence],
     roles: Roles,
+    part: Interval | None = None,
 ) -> Finding:
-    """An explanation that has been challenged. Raises if either model oversteps its role."""
+    """An explanation that has been challenged. Raises if either model oversteps its role.
+
+    `part` is given when only that much of the cited edit was compared, and the explanation then says so.
+    """
     proposed = roles.interpreter.explain(edit, submitted, source, evidence)
     if not set(proposed.evidence_ids) <= {e.id for e in evidence}:
         raise ValueError("the explanation cites evidence that it was not given")
     # The readings hold the words the explanation rests on. Without them the Skeptic could not check it.
     cited = [*evidence, *readings]
+    scope = f"Under the picture at {_seconds(part)}: " if part else ""
     finding = proposed.model_copy(
-        update={"evidence_ids": [e.id for e in cited], "interpretation": True, "supersedes": None}
+        update={
+            "statement": scope + proposed.statement,
+            "evidence_ids": [e.id for e in cited],
+            "interpretation": True,
+            "supersedes": None,
+        }
     )
     verdict = roles.skeptic.challenge(finding, cited)
     if verdict.status is not finding.status and verdict.status not in _LOWER[finding.status]:

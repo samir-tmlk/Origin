@@ -25,7 +25,7 @@ from origin.contracts import (
 )
 from origin.orchestrator import decompile
 from origin.orchestrator.decode import cut
-from origin.orchestrator.interpret import MAX_EDITS, Roles, _differing_subtitles, interpret
+from origin.orchestrator.interpret import Roles, _differing_subtitles, interpret
 
 from .conftest import ffmpeg, through_ledger
 
@@ -107,19 +107,55 @@ def test_an_order_is_read_with_its_surroundings():
     assert models.wanted == [("one", 0, 12)]
 
 
-def test_replaced_sound_is_compared_with_what_the_picture_was_recorded_with():
-    def block(start, end, source, reference):
-        place = Interval(start=reference, end=reference + end - start)
-        query = Interval(start=start, end=end)
-        return Block(query=query, source_id=source, reference=place, correspondence_ids=["c"])
+def shot(start, end, source, reference):
+    place = Interval(start=reference, end=reference + end - start)
+    query = Interval(start=start, end=end)
+    return Block(query=query, source_id=source, reference=place, correspondence_ids=["c"])
 
-    blocks = [block(0, 3, "one", 10), block(3, 12, "two", 20)]
-    swap = edit(EditKind.AUDIO_REPLACED, (1, 8), (50, 57), source="three")
+
+def test_replaced_sound_is_compared_with_what_every_shot_was_recorded_with():
+    # The second shot is divided in the timeline, as it is where a sound starts or stops.
+    blocks = [shot(0, 3, "one", 10), shot(3, 6, "two", 20), shot(6, 9, "two", 23), shot(9, 12, "one", 40)]
+    swap = edit(EditKind.AUDIO_REPLACED, (1, 10), (50, 59), source="three")
     models = Models()
     result = models.run(timeline(swap, blocks=blocks))
-    assert models.wanted == [("two", 20, 25)]
-    assert models.explained[0][0].kind is EditKind.AUDIO_REPLACED
-    assert "ev" in result.findings[0].evidence_ids
+    assert models.wanted == [("one", 11, 13), ("two", 20, 26), ("one", 40, 41)]
+    assert [e.source_id for e, _, _ in models.explained] == ["one", "two", "one"]
+    assert {e.kind for e, _, _ in models.explained} == {EditKind.AUDIO_REPLACED}
+    assert len(models.challenged) == len(result.findings) == 3
+    for finding, span in zip(result.findings, ("1.00-3.00s", "3.00-9.00s", "9.00-10.00s"), strict=True):
+        assert span in finding.statement and "ev" in finding.evidence_ids
+    assert not result.unresolved
+
+
+def test_replaced_sound_under_one_shot_is_explained_as_a_whole():
+    swap = edit(EditKind.AUDIO_REPLACED, (1, 8), (50, 57), source="three")
+    result = Models().run(timeline(swap, blocks=[shot(0, 12, "one", 10)]))
+    assert [f.statement for f in result.findings] == ["reading-1"]
+
+
+def test_a_shot_whose_original_sound_is_not_interpreted_is_named():
+    class Failing(Models):
+        def explain(self, edit, *rest):
+            if edit.source_id == "two":
+                raise RuntimeError("synthetic outage")
+            return super().explain(edit, *rest)
+
+    blocks = [shot(0, 3, "one", 10), shot(3, 6, "two", 20), Block(query=Interval(start=6, end=12))]
+    swap = edit(EditKind.AUDIO_REPLACED, (1, 8), (50, 57), source="three")
+    result = Failing().run(timeline(swap, blocks=blocks))
+    assert len(result.findings) == 1 and "1.00-3.00s" in result.findings[0].statement
+    assert result.failed and len(result.unresolved) == 2
+    assert all("was not interpreted" in note for note in result.unresolved)
+    assert any("3.00-6.00s: synthetic outage" in note for note in result.unresolved)
+    assert any("6.00-8.00s: no attributed picture" in note for note in result.unresolved)
+
+
+def test_replaced_sound_without_a_known_picture_is_not_a_failure():
+    models = Models()
+    result = models.run(timeline(edit(EditKind.AUDIO_REPLACED, (1, 8), (50, 57))))
+    assert not models.wanted and not result.findings and not result.failed
+    assert "was not interpreted" in result.unresolved[0]
 
 
 def test_the_skeptic_sees_the_words_and_the_report_keeps_them():
@@ -156,13 +192,29 @@ def test_a_passage_with_nothing_in_it_is_not_explained():
     assert "was not interpreted" in result.unresolved[0]
 
 
-def test_edits_past_the_limit_are_named():
-    edits = [edit(EditKind.REMOVED, (i, i + 0.1), (20 + 2 * i, 21 + 2 * i)) for i in range(MAX_EDITS + 2)]
+def test_every_edit_is_explained_and_challenged():
+    edits = [edit(EditKind.REMOVED, (i / 4, i / 4 + 0.1), (20 + 2 * i, 21 + 2 * i)) for i in range(25)]
     models = Models()
     result = models.run(timeline(*edits))
-    assert len(result.findings) == len(models.explained) == MAX_EDITS
-    assert len(result.unresolved) == 2
-    assert not result.failed
+    assert len(result.findings) == len(models.explained) == len(models.challenged) == 25
+    assert not result.unresolved and not result.failed
+
+
+@pytest.mark.parametrize("failing", ["explain", "challenge"])
+def test_a_failed_subtitle_check_claims_no_mismatch(monkeypatch, failing):
+    def unavailable(*_):
+        raise RuntimeError("synthetic outage")
+
+    models = Models(submitted=[seen(0, 2, "speech", "we go at noon"), seen(2.5, 4, "subtitle", "Then we eat")])
+    monkeypatch.setattr(models, failing, unavailable)
+    result = models.run(timeline())
+    assert result.failed and not result.findings
+    (note,) = result.unresolved
+    assert "was not interpreted" in note and "synthetic outage" in note
+    assert "differ" not in note and "mismatch" not in note
+    (kept,) = result.evidence  # what prompted the check
+    assert kept.tier is Tier.OBSERVED and kept.id in note
+    assert [o["text"] for o in kept.data["observations"]] == ["we go at noon", "Then we eat"]
 
 
 @pytest.mark.parametrize(
@@ -278,6 +330,26 @@ def test_a_failing_model_leaves_the_measured_report(sources, tmp_path, gemini, m
     assert report.investigation.state == "partial" and not report.findings
     assert [e.kind for e in report.timeline.edits] == [EditKind.REMOVED]
     assert "was not interpreted" in report.unresolved[0] and "synthetic outage" in report.unresolved[0]
+    through_ledger(report)
+
+
+def test_sound_replaced_under_two_shots_is_explained_for_both(sources, tmp_path, gemini):
+    """The aligner reports one replacement here, and each shot had its own original sound."""
+    query = tmp_path / "query.mp4"
+    graph = (
+        "[0:v]trim=1:4,setpts=PTS-STARTPTS[a];[1:v]trim=6:9,setpts=PTS-STARTPTS[b];[a][b]concat=n=2:v=1[v];"
+        "[1:a]atrim=0:6,asetpts=PTS-STARTPTS[s]"
+    )
+    inputs = ("-i", sources["one"], "-i", sources["two"])
+    ffmpeg(*inputs, "-filter_complex", graph, "-map", "[v]", "-map", "[s]", query)
+    report = decompile(query, sources)
+
+    (swap,) = [e for e in report.timeline.edits if e.kind is EditKind.AUDIO_REPLACED]
+    found = [f for f in report.findings if f.statement.startswith("Under the picture at")]
+    assert len(found) == 2 and len({f.id for f in found}) == 2
+    assert all(set(swap.evidence_ids) < set(f.evidence_ids) for f in found)
+    assert {"one", "two"} <= {e.data["watched"] for e in report.evidence if "watched" in e.data}
+    assert report.investigation.state == "complete"
     through_ledger(report)
 
 
